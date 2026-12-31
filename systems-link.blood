@@ -1,0 +1,120 @@
+namespace bloodmap
+
+@derive(Copy)
+struct SystemTarget { file: u32, id: u32 }
+
+struct SystemIndex {
+    scopes: Vec<str>
+    symbols: Map<str, SystemTarget>
+    packages: Map<str, str>
+}
+
+fn system_scope(path: str, info: SystemFile, mains: Map<str, str>) -> str {
+    let file = file_name(path)
+    let dir = path[0..path.len() - file.len()].clone()
+    if info.go {
+        let root = dir.clone()
+        let scope = "local:${dir}"
+        while true {
+            if mains.lookup("go:${root}") is .Some(module) {
+                scope = if root == dir { "go:${module}" } else { "go:${module}/${dir[root.len()..dir.len() - 1]}" }
+                break
+            }
+            if root.is_empty() { break }
+            let parent = root[0..root.len() - 1].clone()
+            root = parent[0..parent.len() - file_name(parent).len()].clone()
+        }
+        if info.package_name.ends_with("_test") { return "${scope}#test" }
+        return scope
+    }
+    let root = ""
+    for piece in dir.split("/") {
+        if piece.is_empty() { continue }
+        root = "${root}${piece}/"
+        if piece == "src" { break }
+    }
+    if !root.ends_with("src/") { root = "" }
+    let relative = dir[root.len()..dir.len()].clone().replace("/", ".")
+    let leaf = if file == "lib.rs" || file == "main.rs" || file == "mod.rs" { "" }
+        else { file[0..file.len() - 3].clone() }
+    let base = "rs:${root}#"
+    if relative.is_empty() && leaf.is_empty() { return base }
+    if leaf.is_empty() { return "${base}.${relative[0..relative.len() - 1]}" }
+    "${base}.${relative}${leaf}"
+}
+
+fn index_systems(files: Vec<FileFacts>, mains: Map<str, str>) -> SystemIndex {
+    let idx = SystemIndex { scopes: [], symbols: Map.new<str, SystemTarget>(), packages: Map.new<str, str>() }
+    for i in 0..files.len() {
+        let .Some(info) = files[i].system else { idx.scopes.push(""); continue }
+        let scope = system_scope(files[i].path, info, mains)
+        idx.scopes.push(scope.clone())
+        if info.go { idx.packages.insert(scope.clone(), info.package_name.clone()) }
+        for d in 0..info.keys.len() {
+            let key = if d == 0 { scope.clone() } else { "${scope}.${info.keys[d]}" }
+            // A package can span files. Never select an arbitrary duplicate function.
+            if idx.symbols.lookup(key) is .Some(_) {
+                if d != 0 { idx.symbols.insert(key, SystemTarget { file: NONE, id: NONE }) }
+            } else {
+                idx.symbols.insert(key, SystemTarget { file: i.to_u32(), id: d.to_u32() })
+            }
+        }
+    }
+    move idx
+}
+
+fn rust_path(scope: str, path: str, absolute: bool) -> str {
+    let crate = scope.split("#")[0].clone()
+    let base = if absolute { "${crate}#" } else { scope.clone() }
+    let parts = path.split(".")
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if part == "crate" { base = "${crate}#" }
+        else if part == "self" && i == 0 { base = scope.clone() }
+        else if part == "super" {
+            if i == 0 { base = scope.clone() }
+            if base.ends_with("#") { return "" }
+            let names = base.split(".")
+            base = base[0..base.len() - names[names.len() - 1].len() - 1].clone()
+        } else if part != "self" { base = "${base}.${part}" }
+    }
+    base
+}
+
+fn Project.system_edges(p: Project, i: u32, info: SystemFile, mut out: Vec<Edge>) {
+    let scope = p.systems.scopes[i.to_u64()]
+    let aliases = Map.new<str, str>()
+    let imported = Set.new<str>()
+    let seen = Set.new<(u32,u32,u32)>()
+    for item in info.imports {
+        let path = item.path
+        if path.is_empty() { continue }
+        let key = if info.go { "go:${path}" } else { rust_path(scope, path, true) }
+        let parts = path.split(".")
+        let default_name = if info.go { p.systems.packages.lookup(key) ?? file_name(path) }
+            else if parts.len() > 1 && parts[parts.len() - 1] == "self" { parts[parts.len() - 2].clone() }
+            else { parts[parts.len() - 1].clone() }
+        let alias = if item.alias.is_empty() { default_name.clone() } else { item.alias.clone() }
+        if alias != "_" && alias != "." { aliases.insert(alias, key.clone()) }
+        if !imported.insert(key.clone()) { continue }
+        if p.systems.symbols.lookup(key) is .Some(dest) {
+            if dest.file != NONE && dest.file != i {
+                out.push(Edge { relation: if dest.id == 0 { .ImportsFrom } else { .Imports },
+                    file: i, from: 0, to_file: dest.file, to: dest.id, line: item.line, external: "" })
+            }
+        } else {
+            out.push(Edge { relation: .ImportsFrom, file: i, from: 0, to_file: NONE,
+                to: 0, line: item.line, external: if info.go { path.clone() } else { path.replace(".", "::") } })
+        }
+    }
+    for c in info.calls {
+        let first = c.name.split(".")[0].clone()
+        let key = if aliases.lookup(first) is .Some(target) { "${target}${c.name[first.len()..c.name.len()]}" }
+            else if info.go { "${scope}.${c.name}" }
+            else { rust_path(scope, c.name, false) }
+        let .Some(dest) = p.systems.symbols.lookup(key) else { continue }
+        if dest.file == NONE || dest.id == 0 || !seen.insert((c.from,dest.file,dest.id)) { continue }
+        out.push(Edge { relation: .Calls, file: i, from: c.from, to_file: dest.file,
+            to: dest.id, line: c.line, external: "" })
+    }
+}

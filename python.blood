@@ -1,0 +1,619 @@
+namespace bloodmap
+
+/// Grammar ids for Python, looked up once per run.
+@derive(Copy)
+pub struct Py {
+    function_definition: u32, class_definition: u32, lambda: u32, decorated_definition: u32, decorator: u32,
+    list_comprehension: u32, set_comprehension: u32, dictionary_comprehension: u32, generator_expression: u32,
+    for_in_clause: u32, for_statement: u32, as_pattern: u32, as_pattern_target: u32, with_item: u32,
+    except_clause: u32, assignment: u32, named_expression: u32, global_statement: u32, nonlocal_statement: u32,
+    import_statement: u32, import_from_statement: u32, aliased_import: u32, wildcard_import: u32,
+    identifier: u32, attribute: u32, call: u32, await_: u32, yield_: u32, parenthesized_expression: u32,
+    conditional_expression: u32, boolean_operator: u32, binary_operator: u32, union_type: u32,
+    subscript: u32, string: u32, string_content: u32, type_: u32, generic_type: u32, type_parameter: u32,
+    pattern_list: u32, tuple_pattern: u32, list_pattern: u32, list_splat_pattern: u32, dictionary_splat_pattern: u32,
+    tuple: u32, list: u32, expression_list: u32, keyword_argument: u32, return_statement: u32,
+    typed_parameter: u32, default_parameter: u32, typed_default_parameter: u32,
+    f_name: u32, f_parameters: u32, f_superclasses: u32, f_left: u32, f_right: u32, f_type: u32, f_value: u32,
+    f_alias: u32, f_module_name: u32, f_object: u32, f_attribute: u32, f_function: u32, f_arguments: u32,
+    f_return_type: u32, f_body: u32, f_subscript: u32, f_operator: u32,
+}
+
+pub fn Py.load() -> Py needs { Ts } {
+    let l = Lang.Py
+    Py {
+        function_definition: kind(l, "function_definition"), class_definition: kind(l, "class_definition"),
+        lambda: kind(l, "lambda"), decorated_definition: kind(l, "decorated_definition"),
+        decorator: kind(l, "decorator"), list_comprehension: kind(l, "list_comprehension"),
+        set_comprehension: kind(l, "set_comprehension"), dictionary_comprehension: kind(l, "dictionary_comprehension"),
+        generator_expression: kind(l, "generator_expression"), for_in_clause: kind(l, "for_in_clause"),
+        for_statement: kind(l, "for_statement"), as_pattern: kind(l, "as_pattern"),
+        as_pattern_target: kind(l, "as_pattern_target"), with_item: kind(l, "with_item"),
+        except_clause: kind(l, "except_clause"), assignment: kind(l, "assignment"),
+        named_expression: kind(l, "named_expression"), global_statement: kind(l, "global_statement"),
+        nonlocal_statement: kind(l, "nonlocal_statement"), import_statement: kind(l, "import_statement"),
+        import_from_statement: kind(l, "import_from_statement"), aliased_import: kind(l, "aliased_import"),
+        wildcard_import: kind(l, "wildcard_import"), identifier: kind(l, "identifier"),
+        attribute: kind(l, "attribute"), call: kind(l, "call"),
+        await_: kind(l, "await"), yield_: kind(l, "yield"),
+        parenthesized_expression: kind(l, "parenthesized_expression"), conditional_expression: kind(l, "conditional_expression"),
+        boolean_operator: kind(l, "boolean_operator"), binary_operator: kind(l, "binary_operator"),
+        union_type: kind(l, "union_type"), subscript: kind(l, "subscript"),
+        string: kind(l, "string"), string_content: kind(l, "string_content"),
+        type_: kind(l, "type"), generic_type: kind(l, "generic_type"),
+        type_parameter: kind(l, "type_parameter"), pattern_list: kind(l, "pattern_list"),
+        tuple_pattern: kind(l, "tuple_pattern"), list_pattern: kind(l, "list_pattern"),
+        list_splat_pattern: kind(l, "list_splat_pattern"), dictionary_splat_pattern: kind(l, "dictionary_splat_pattern"),
+        tuple: kind(l, "tuple"), list: kind(l, "list"),
+        expression_list: kind(l, "expression_list"), keyword_argument: kind(l, "keyword_argument"),
+        return_statement: kind(l, "return_statement"), typed_parameter: kind(l, "typed_parameter"),
+        default_parameter: kind(l, "default_parameter"), typed_default_parameter: kind(l, "typed_default_parameter"),
+        f_name: field(l, "name"), f_parameters: field(l, "parameters"),
+        f_superclasses: field(l, "superclasses"), f_left: field(l, "left"),
+        f_right: field(l, "right"), f_type: field(l, "type"),
+        f_value: field(l, "value"), f_alias: field(l, "alias"),
+        f_module_name: field(l, "module_name"), f_object: field(l, "object"),
+        f_attribute: field(l, "attribute"), f_function: field(l, "function"),
+        f_arguments: field(l, "arguments"), f_return_type: field(l, "return_type"),
+        f_body: field(l, "body"), f_subscript: field(l, "subscript"),
+        f_operator: field(l, "operator"),
+    }
+}
+
+/// Every child of `p` that is not punctuation or a keyword.
+fn parts(a: Ast, p: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if p == NONE { return out }
+    let c = a.first(p)
+    for _ in 0..a.nodes.len() {
+        if c == NONE { break }
+        let t = a.nodes[c.to_u64()]
+        if t.end > t.start {
+            let b = a.src[t.start.to_u64()]
+            let word = b == 95 || (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b >= 128
+            let quoted = b == 34 || b == 39
+            let bracket = (b == 40 || b == 91 || b == 123 || b == 42 || b == 45 || b == 126) && t.end - t.start > 2
+            if word || quoted || bracket { out.push(c) }
+        }
+        c = a.next(c)
+    }
+    out
+}
+
+/// Source text without spaces, so `a . b` reads as `a.b`.
+fn dotted(a: Ast, i: u32) -> str {
+    if i == NONE { return "" }
+    a.text(i).replace(" ", "").replace("\\", "").replace("\n", "").replace("\r", "").replace("\t", "")
+}
+
+/// Finds a name the Python way: a class body's names are not visible inside its methods.
+fn Extractor.py_lookup(x: Extractor, scope: u32, name: str) -> u32 {
+    let s = scope
+    for _ in 0..x.scopes.len() {
+        if s == NONE { break }
+        if s == scope || !x.classes.contains(s) {
+            if x.scopes[s.to_u64()].names.lookup(name) is .Some(b) { return b }
+        }
+        s = x.scopes[s.to_u64()].parent
+    }
+    NONE
+}
+
+/// The plain names an assignment target introduces.
+fn Extractor.py_declare(mut x: Extractor, a: Ast, k: Py, i: u32, scope: u32) {
+    if i == NONE { return }
+    let kd = a.kind(i)
+    if kd == k.identifier { let _ = x.declare(scope, a.text(i), false); return }
+    if kd == k.pattern_list || kd == k.tuple_pattern || kd == k.list_pattern || kd == k.list_splat_pattern
+        || kd == k.as_pattern_target || kd == k.tuple || kd == k.list || kd == k.expression_list
+        || kd == k.parenthesized_expression {
+        for c in parts(a, i) { x.py_declare(a, k, c, scope) }
+    }
+}
+
+/// The identifier a parameter introduces, or `NONE`.
+fn parameter_name(a: Ast, k: Py, i: u32) -> u32 {
+    let kd = a.kind(i)
+    if kd == k.identifier { return i }
+    if kd == k.default_parameter || kd == k.typed_default_parameter { return a.child(i, k.f_name) }
+    if kd == k.typed_parameter || kd == k.list_splat_pattern || kd == k.dictionary_splat_pattern {
+        let own = a.child_of_kind(i, k.identifier)
+        if own != NONE { return own }
+        let c = a.first(i)
+        return if c != NONE && kd == k.typed_parameter { parameter_name(a, k, c) } else { NONE }
+    }
+    NONE
+}
+
+/// The decorators above `i`, by name: `functools.wraps(f)` is `functools.wraps`.
+fn decorators(a: Ast, k: Py, i: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    let p = a.nodes[i.to_u64()].parent
+    if p == NONE || a.kind(p) != k.decorated_definition { return out }
+    let c = a.first(p)
+    for _ in 0..a.nodes.len() {
+        if c == NONE { break }
+        if a.kind(c) == k.decorator {
+            for e in parts(a, c) {
+                out.push(dotted(a, if a.kind(e) == k.call { a.child(e, k.f_function) } else { e }))
+            }
+        }
+        c = a.next(c)
+    }
+    out
+}
+
+/// Pass 1: scopes, declared names and definitions.
+fn Extractor.py_declare_all(mut x: Extractor, a: Ast, k: Py) {
+    x.scopes.push(Scope { parent: NONE, function: 0, names: Map.new<str, u32>() })
+    for at in 0..a.nodes.len() {
+        let i = at.to_u32()
+        let n = a.nodes[at]
+        let kd = n.kind
+        let outer = if n.parent == NONE { 0 } else { x.scope_of[n.parent.to_u64()] }
+        let owner = if n.parent == NONE { 0 } else { x.inside[n.parent.to_u64()] }
+        let this = if n.parent == NONE { 0 } else { x.this_of[n.parent.to_u64()] }
+        let scope = outer
+        let def = owner
+        if kd == k.function_definition || kd == k.class_definition || kd == k.lambda {
+            scope = x.scopes.len().to_u32()
+            x.scopes.push(Scope { parent: outer, function: scope, names: Map.new<str, u32>() })
+        }
+        if kd == k.function_definition || kd == k.class_definition {
+            let nm = a.child(i, k.f_name)
+            let marks = decorators(a, k, i)
+            let is_class = kd == k.class_definition
+            let class = x.classes.lookup(outer)
+            let stub = false
+            let getter = false
+            let is_static = false
+            let on_class = false
+            for m in marks {
+                if m == "overload" || m.ends_with(".overload") { stub = true }
+                if m.ends_with("property") { getter = true }
+                if m == "staticmethod" { is_static = true }
+                if m == "classmethod" { on_class = true }
+            }
+            // An overload only announces the real function.
+            if nm != NONE && !stub {
+                let kind = if is_class { DefKind.Class } else if class is .Some(_) { DefKind.Method } else { DefKind.Function }
+                let name = a.text(nm)
+                if name == "__new__" || name == "__init_subclass__" || name == "__class_getitem__" { on_class = true }
+                let d = x.push_def(kind, name.clone(), a.line(nm), owner)
+                x.def_of[at] = d
+                def = d
+                let b = x.declare(outer, name, false)
+                let v = x.val(.Def { d })
+                // Reading a property runs it.
+                if getter && !is_class { v = x.val(.Called { callee: v }) }
+                x.f.binds[b.to_u64()] = x.either(x.f.binds[b.to_u64()], v)
+                if is_class { x.classes.insert(scope, d) }
+            }
+            if !is_class {
+                let own = 0u32
+                if class is .Some(d) {
+                    this = x.val(.This { d })
+                    own = if is_static { 0 } else if on_class { x.val(.Def { d }) } else { this }
+                }
+                for p in parts(a, a.child(i, k.f_parameters)) {
+                    let pn = parameter_name(a, k, p)
+                    if pn == NONE { continue }
+                    let b = x.declare(scope, a.text(pn), true)
+                    if own != 0 && a.kind(p) != k.list_splat_pattern { x.f.binds[b.to_u64()] = own }
+                    own = 0
+                }
+            }
+        }
+        if kd == k.lambda {
+            let left = if n.parent != NONE && a.kind(n.parent) == k.assignment { a.child(n.parent, k.f_left) } else { NONE }
+            if left != NONE && a.kind(left) == k.identifier && n.field == k.f_right {
+                let kind = if x.classes.contains(outer) { DefKind.Method } else { DefKind.Function }
+                let d = x.push_def(kind, a.text(left), a.line(left), owner)
+                x.def_of[at] = d
+                def = d
+            }
+            for p in parts(a, a.child(i, k.f_parameters)) {
+                let pn = parameter_name(a, k, p)
+                if pn != NONE { let _ = x.declare(scope, a.text(pn), true) }
+            }
+        }
+        if kd == k.list_comprehension || kd == k.set_comprehension || kd == k.dictionary_comprehension
+            || kd == k.generator_expression {
+            scope = x.scopes.len().to_u32()
+            let function = x.scopes[outer.to_u64()].function
+            x.scopes.push(Scope { parent: outer, function, names: Map.new<str, u32>() })
+        }
+        if kd == k.for_in_clause || kd == k.for_statement || kd == k.assignment { x.py_declare(a, k, a.child(i, k.f_left), scope) }
+        if kd == k.as_pattern { x.py_declare(a, k, a.child(i, k.f_alias), scope) }
+        if kd == k.named_expression { x.py_declare(a, k, a.child(i, k.f_name), x.scopes[scope.to_u64()].function) }
+        if kd == k.global_statement || kd == k.nonlocal_statement {
+            let c = a.first(i)
+            for _ in 0..a.nodes.len() {
+                if c == NONE { break }
+                if a.kind(c) == k.identifier {
+                    let name = a.text(c)
+                    let up = x.scopes[scope.to_u64()].parent
+                    let b = if kd == k.global_statement { x.declare(0, name, false) }
+                        else if up == NONE { NONE } else { x.py_lookup(up, name) }
+                    if b != NONE { x.scopes[scope.to_u64()].names.insert(name, b) }
+                }
+                c = a.next(c)
+            }
+        }
+        if kd == k.import_statement || kd == k.import_from_statement {
+            let c = a.first(i)
+            for _ in 0..a.nodes.len() {
+                if c == NONE { break }
+                if a.nodes[c.to_u64()].field == k.f_name { let _ = x.declare(scope, local_name(a, k, c), false) }
+                if a.kind(c) == k.wildcard_import { x.has_star = true }
+                c = a.next(c)
+            }
+        }
+        if kd == k.yield_ { x.generators.insert(def) }
+        x.scope_of[at] = scope
+        x.inside[at] = def
+        x.this_of[at] = this
+    }
+}
+
+/// The name an import gives in this file: `import a.b` gives `a`.
+fn local_name(a: Ast, k: Py, i: u32) -> str {
+    if a.kind(i) == k.aliased_import { return a.text(a.child(i, k.f_alias)) }
+    let c = a.first(i)
+    if c == NONE { a.text(i) } else { a.text(c) }
+}
+
+fn Extractor.py_value(mut x: Extractor, a: Ast, k: Py, i: u32) -> u32 {
+    if i == NONE { return 0 }
+    let known = x.memo[i.to_u64()]
+    if known != NONE { return known }
+    x.memo[i.to_u64()] = 0
+    let v = x.py_compute(a, k, i)
+    x.memo[i.to_u64()] = v
+    v
+}
+
+fn Extractor.py_compute(mut x: Extractor, a: Ast, k: Py, i: u32) -> u32 {
+    let kd = a.kind(i)
+    if kd == k.identifier {
+        let name = a.text(i)
+        let b = x.py_lookup(x.scope_of[i.to_u64()], name)
+        if b != NONE { return x.val(.Bind { b }) }
+        if !x.has_star { return 0 }
+        // Perhaps one of the `from m import *` lines brings it in.
+        let own = x.val(.Own)
+        return x.member(own, name)
+    }
+    if kd == k.attribute {
+        if !x.modules.is_empty() {
+            if x.modules.lookup(dotted(a, i)) is .Some(v) { return v }
+        }
+        let base = x.py_value(a, k, a.child(i, k.f_object))
+        let name = a.text(a.child(i, k.f_attribute))
+        if name == "__class__" { return x.class_of(base) }
+        return x.member(base, name)
+    }
+    if kd == k.call {
+        let callee = a.child(i, k.f_function)
+        if a.kind(callee) == k.identifier {
+            let name = a.text(callee)
+            if name == "super" {
+                return if x.f.vals[x.this_of[i.to_u64()].to_u64()] is .This { d } { x.val(.Super { d }) } else { 0 }
+            }
+            let given = parts(a, a.child(i, k.f_arguments))
+            if (name == "staticmethod" || name == "classmethod" || name == "partial") && !given.is_empty() {
+                return x.py_value(a, k, given[0])
+            }
+            if name == "type" {
+                if given.len() == 1 {
+                    let v = x.py_value(a, k, given[0])
+                    return x.class_of(v)
+                }
+            }
+        }
+        if a.kind(callee) == k.attribute {
+            let name = a.text(a.child(callee, k.f_attribute))
+            let given = parts(a, a.child(i, k.f_arguments))
+            if name == "partial" && !given.is_empty() { return x.py_value(a, k, given[0]) }
+            if name == "__new__" && !given.is_empty() {
+                // `super().__new__(cls)` makes one of `cls`.
+                let class = x.py_value(a, k, given[0])
+                return if class == 0 { 0 } else { x.val(.New { class }) }
+            }
+        }
+        let c = x.py_value(a, k, callee)
+        return if c == 0 { 0 } else { x.val(.Called { callee: c }) }
+    }
+    if kd == k.await_ || kd == k.parenthesized_expression {
+        return x.py_value(a, k, if kd == k.await_ { a.last_child(i) } else { a.next(a.first(i)) })
+    }
+    if kd == k.conditional_expression {
+        let l = x.py_value(a, k, a.first(i))
+        let r = x.py_value(a, k, a.last_child(i))
+        return x.either(l, r)
+    }
+    if kd == k.boolean_operator {
+        let r = x.py_value(a, k, a.child(i, k.f_right))
+        if a.text(a.child(i, k.f_operator)) == "and" { return r }
+        let l = x.py_value(a, k, a.child(i, k.f_left))
+        return x.either(l, r)
+    }
+    if kd == k.named_expression { return x.py_value(a, k, a.child(i, k.f_value)) }
+    if kd == k.assignment { return x.py_value(a, k, a.child(i, k.f_right)) }
+    if kd == k.lambda {
+        let d = x.def_of[i.to_u64()]
+        return if d == NONE { 0 } else { x.val(.Def { d }) }
+    }
+    0
+}
+
+/// The class of `self`, for `self.__class__` and `type(self)`.
+fn Extractor.class_of(mut x: Extractor, v: u32) -> u32 {
+    let at = v
+    if x.f.vals[at.to_u64()] is .Bind { b } { at = x.f.binds[b.to_u64()] }
+    if x.f.vals[at.to_u64()] is .This { d } { x.val(.Def { d }) } else { 0 }
+}
+
+/// The class a type hint names; `0` for `str`, lists and other built-in types.
+fn Extractor.py_type(mut x: Extractor, a: Ast, k: Py, i: u32) -> u32 {
+    if i == NONE { return 0 }
+    let kd = a.kind(i)
+    if kd == k.type_ || kd == k.parenthesized_expression {
+        let inner = parts(a, i)
+        return if inner.is_empty() { 0 } else { x.py_type(a, k, inner[0]) }
+    }
+    if kd == k.identifier || kd == k.attribute {
+        let name = a.text(i)
+        if name == "Self" || name.ends_with(".Self") {
+            return if x.f.vals[x.this_of[i.to_u64()].to_u64()] is .This { d } { x.val(.Def { d }) } else { 0 }
+        }
+        return x.py_value(a, k, i)
+    }
+    if kd == k.string {
+        // A class named before it exists: `-> "Shop"`.
+        let c = a.child_of_kind(i, k.string_content)
+        if c == NONE { return 0 }
+        let v = 0u32
+        let scope = x.scope_of[i.to_u64()]
+        let words = std.text.split(a.text(c), ".")
+        for n in 0..words.len() {
+            let part = words[n].clone()
+            if n == 0 {
+                let b = x.py_lookup(scope, part)
+                v = if b == NONE { 0 } else { x.val(.Bind { b }) }
+            } else { v = x.member(v, part) }
+        }
+        return v
+    }
+    if kd == k.binary_operator || kd == k.union_type {
+        let found = 0u32
+        for c in parts(a, i) {
+            let t = x.py_type(a, k, c)
+            found = x.either(found, t)
+        }
+        return found
+    }
+    if kd == k.generic_type || kd == k.subscript {
+        let head = if kd == k.subscript { a.child(i, k.f_value) } else { a.first(i) }
+        if head == NONE { return 0 }
+        let name = a.text(head)
+        for w in ["Optional", "Annotated", "ClassVar", "Final", "Union"] {
+            if name == w || name.ends_with(".${w}") {
+                let inner = if kd == k.subscript { a.child(i, k.f_subscript) } else {
+                    let all = parts(a, a.child_of_kind(i, k.type_parameter))
+                    if all.is_empty() { NONE } else { all[0] }
+                }
+                return x.py_type(a, k, inner)
+            }
+        }
+        return x.py_type(a, k, head)
+    }
+    0
+}
+
+/// Something of the type written at `i`.
+fn Extractor.py_typed(mut x: Extractor, a: Ast, k: Py, i: u32) -> u32 {
+    let c = x.py_type(a, k, i)
+    if c == 0 { 0 } else { x.val(.New { class: c }) }
+}
+
+/// Whether finding out what `v` is could need variable `b`.
+fn Extractor.needs_bind(x: Extractor, v: u32, b: u32) -> bool {
+    let todo: Vec<u32> = [v]
+    let seen = Set.new<u32>()
+    while !todo.is_empty() {
+        let at = todo.pop() ?? 0
+        if at == 0 || !seen.insert(at) { continue }
+        match x.f.vals[at.to_u64()] {
+            .Bind { b: other } => { if other == b { return true }; todo.push(x.f.binds[other.to_u64()]) },
+            .Member { base, .. } => todo.push(base),
+            .New { class } => todo.push(class),
+            .Called { callee } => todo.push(callee),
+            .Or { a, b: r } => { todo.push(a); todo.push(r) },
+            _ => {},
+        }
+    }
+    false
+}
+
+/// Adds one more thing variable `b` may be. A value built from the variable itself adds nothing.
+fn Extractor.py_bind(mut x: Extractor, b: u32, v: u32) {
+    if b == NONE || v == 0 || x.needs_bind(v, b) { return }
+    x.f.binds[b.to_u64()] = x.either(x.f.binds[b.to_u64()], v)
+}
+
+/// Gives the target at `i` the value `v`; `from` is the expression, to split `a, b = c, d`.
+fn Extractor.py_assign(mut x: Extractor, a: Ast, k: Py, i: u32, v: u32, from: u32) {
+    if i == NONE { return }
+    let kd = a.kind(i)
+    if kd == k.identifier {
+        x.py_bind(x.py_lookup(x.scope_of[i.to_u64()], a.text(i)), v)
+    } else if kd == k.attribute {
+        let base = x.py_value(a, k, a.child(i, k.f_object))
+        if base == 0 || v == 0 { return }
+        let name = x.name(a.text(a.child(i, k.f_attribute)))
+        x.f.assigns.push(Assign { base, name, val: v })
+    } else if kd == k.as_pattern_target {
+        for c in parts(a, i) { x.py_assign(a, k, c, v, NONE) }
+    } else if from != NONE && (a.kind(from) == k.expression_list || a.kind(from) == k.tuple || a.kind(from) == k.list) {
+        let left = parts(a, i)
+        let right = parts(a, from)
+        if left.len() != right.len() { return }
+        for n in 0..left.len() {
+            let each = x.py_value(a, k, right[n])
+            x.py_assign(a, k, left[n], each, right[n])
+        }
+    }
+}
+
+fn Extractor.py_import(mut x: Extractor, a: Ast, k: Py, i: u32) {
+    let line = a.line(i)
+    let scope = x.scope_of[i.to_u64()]
+    let from = a.kind(i) == k.import_from_statement
+    let module = 0u32
+    if from {
+        module = x.import(dotted(a, a.child(i, k.f_module_name)), line, false)
+    }
+    let c = a.first(i)
+    for _ in 0..a.nodes.len() {
+        if c == NONE { break }
+        if from && a.kind(c) == k.wildcard_import { x.f.stars.push(module) }
+        if a.nodes[c.to_u64()].field == k.f_name {
+            let local = local_name(a, k, c)
+            let alias = a.kind(c) == k.aliased_import
+            let name = dotted(a, if alias { a.child(c, k.f_name) } else { c })
+            let b = x.py_lookup(scope, local)
+            if from {
+                let v = x.member(module, name)
+                x.py_bind(b, v)
+                x.f.symbols.push(Call { from: 0, line, val: v })
+            } else {
+                let v = x.import(name.clone(), line, false)
+                if alias || name == local { x.py_bind(b, v) } else {
+                    // `import a.b` runs `a` too, and gives the name `a`.
+                    x.modules.insert(name, v)
+                    let t = x.import(local, line, true)
+                    x.py_bind(b, t)
+                }
+            }
+        }
+        c = a.next(c)
+    }
+}
+
+/// Pass 2: values, imports, calls and assignments.
+fn Extractor.py_collect(mut x: Extractor, a: Ast, k: Py) {
+    for at in 0..a.nodes.len() {
+        let i = at.to_u32()
+        let n = a.nodes[at]
+        let kd = n.kind
+        if kd == k.import_statement || kd == k.import_from_statement { x.py_import(a, k, i) }
+        else if kd == k.assignment {
+            let from = a.child(i, k.f_right)
+            let v = x.py_value(a, k, from)
+            let t = x.py_typed(a, k, a.child(i, k.f_type))
+            let both = x.either(v, t)
+            x.py_assign(a, k, a.child(i, k.f_left), both, from)
+        } else if kd == k.named_expression {
+            let v = x.py_value(a, k, a.child(i, k.f_value))
+            x.py_assign(a, k, a.child(i, k.f_name), v, NONE)
+        } else if kd == k.as_pattern {
+            let p = a.nodes[n.parent.to_u64()].kind
+            let v = x.py_value(a, k, a.first(i))
+            if p == k.with_item {
+                let enter = x.member(v, "__enter__")
+                if enter != 0 { enter = x.val(.Called { callee: enter }) }
+                let both = x.either(enter, v)
+                x.py_assign(a, k, a.child(i, k.f_alias), both, NONE)
+            } else if p == k.except_clause && v != 0 {
+                let e = x.val(.New { class: v })
+                x.py_assign(a, k, a.child(i, k.f_alias), e, NONE)
+            }
+        } else if kd == k.function_definition { x.py_signature(a, k, i) }
+        else if kd == k.class_definition && x.def_of[at] != NONE {
+            let d = x.def_of[at].to_u64()
+            let first = true
+            for c in parts(a, a.child(i, k.f_superclasses)) {
+                if a.kind(c) == k.keyword_argument { continue }
+                let v = x.py_value(a, k, if a.kind(c) == k.subscript { a.child(c, k.f_value) } else { c })
+                if first { x.f.supers[d] = v } else if v != 0 {
+                    let more = x.f.mixins.lookup(d.to_u32()) ?? []
+                    more.push(v)
+                    x.f.mixins.insert(d.to_u32(), more)
+                }
+                first = false
+            }
+        } else if kd == k.return_statement {
+            let d = x.inside[at]
+            let c = parts(a, i)
+            // The first part is the word `return`.
+            if c.len() == 2 && d != 0 && !x.generators.contains(d) {
+                let v = x.py_value(a, k, c[1])
+                x.f.returns[d.to_u64()] = x.either(x.f.returns[d.to_u64()], v)
+            }
+        } else if kd == k.lambda && x.def_of[at] != NONE {
+            let v = x.py_value(a, k, a.child(i, k.f_body))
+            x.f.returns[x.def_of[at].to_u64()] = v
+        } else if kd == k.call {
+            let v = x.py_value(a, k, a.child(i, k.f_function))
+            if v != 0 { x.f.calls.push(Call { from: x.inside[at], line: a.line(i), val: v }) }
+        } else if kd == k.decorator {
+            // `@wrap` calls `wrap`; `@wrap(1)` is already a call.
+            for c in parts(a, i) {
+                if a.kind(c) == k.call { continue }
+                let v = x.py_value(a, k, c)
+                if v != 0 { x.f.calls.push(Call { from: x.inside[at], line: a.line(c), val: v }) }
+            }
+        }
+    }
+    for (name, b) in x.scopes[0].names.entries() {
+        let v = x.val(.Bind { b })
+        x.f.objects[0].props.insert(name.clone(), v)
+    }
+    for (scope, d) in x.classes.entries() {
+        for (name, b) in x.scopes[scope.to_u64()].names.entries() {
+            let v = x.val(.Bind { b })
+            // Python keeps one set of names for a class and its instances.
+            x.f.members[d.to_u64()].insert(static_key(name), v)
+            x.f.members[d.to_u64()].insert(name.clone(), v)
+        }
+    }
+}
+
+/// Type hints and default values of a function.
+fn Extractor.py_signature(mut x: Extractor, a: Ast, k: Py, i: u32) {
+    let scope = x.scope_of[i.to_u64()]
+    for p in parts(a, a.child(i, k.f_parameters)) {
+        let at = parameter_name(a, k, p)
+        let kd = a.kind(p)
+        if at == NONE || kd == k.identifier || kd == k.list_splat_pattern || kd == k.dictionary_splat_pattern { continue }
+        if kd == k.typed_parameter && a.nodes[at.to_u64()].parent != p { continue }
+        let b = x.py_lookup(scope, a.text(at))
+        let t = x.py_typed(a, k, a.child(p, k.f_type))
+        x.py_bind(b, t)
+        // The default is read outside the function, where a name may mean something else.
+        let from = a.child(p, k.f_value)
+        if from != NONE && a.kind(from) == k.identifier {
+            let up = x.py_lookup(x.scopes[scope.to_u64()].parent, a.text(from))
+            if up != NONE {
+                let v = x.val(.Bind { b: up })
+                x.py_bind(b, v)
+            }
+        } else {
+            let v = x.py_value(a, k, from)
+            x.py_bind(b, v)
+        }
+    }
+    let d = x.def_of[i.to_u64()]
+    if d == NONE || x.generators.contains(d) { return }
+    let t = x.py_typed(a, k, a.child(i, k.f_return_type))
+    x.f.returns[d.to_u64()] = x.either(t, x.f.returns[d.to_u64()])
+}
+
+pub fn extract_python(path: str, a: Ast, k: Py) -> FileFacts {
+    let x = Extractor.new(path, a)
+    x.f.python = true
+    x.py_declare_all(a, k)
+    x.py_collect(a, k)
+    move x.f
+}

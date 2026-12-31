@@ -1,0 +1,246 @@
+namespace bloodmap
+
+/// One self-contained page: no internet, no other files.
+pub fn page(net: Net, g: Groups) -> std.bytes.Bytes {
+    let data = std.bytes.Bytes.new()
+    data.push_str("{\"files\":[")
+    let file_of = Map.new<str, u64>()
+    for n in net.nodes {
+        if n.kind != DefKind.File || n.external { continue }
+        if file_of.len() > 0 { data.push_str(",") }
+        file_of.insert(n.file.clone(), file_of.len())
+        put(mut data, n.file)
+    }
+    data.push_str("],\"groups\":[")
+    for i in 0..g.names.len() {
+        if i > 0 { data.push_str(",") }
+        put(mut data, g.names[i])
+    }
+    // Each node: name, file (-1 for a package), line, kind, group.
+    data.push_str("],\"nodes\":[")
+    for i in 0..net.nodes.len() {
+        let n = net.nodes[i]
+        data.push_str(if i == 0 { "[" } else { ",[" })
+        put(mut data, n.name)
+        if n.external { data.push_str(",-1,0,0,-1]"); continue }
+        let kind: u32 = match n.kind { .File => 0, .Class => 1, .Function => 2, .Method => 3, .Section => 4 }
+        data.push_str(",${file_of.lookup(n.file) ?? 0},${n.line},${kind},${g.of[i]}]")
+    }
+    // Each link: from, to, relation, line.
+    data.push_str("],\"links\":[")
+    for i in 0..net.links.len() {
+        let l = net.links[i]
+        let r: u32 = match l.relation { .Contains => 0, .Method => 1, .Calls => 2, .ImportsFrom => 3, .Imports => 4, .Inherits => 5, .Mentions => 6 }
+        data.push_str(if i == 0 { "[" } else { ",[" })
+        data.push_str("${l.from},${l.to},${r},${l.line}]")
+    }
+    data.push_str("]}")
+    let out = std.bytes.Bytes.new()
+    out.push_str(PAGE_START)
+    // "<" never appears in the data, so no file name can end the script early.
+    for b in std.bytes.Bytes.into_vec(move data) {
+        if b == 60 { out.push_str("\\u003c") } else { out.push_byte(b) }
+    }
+    out.push_str(PAGE_END)
+    move out
+}
+
+const PAGE_START: str = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Project map</title>
+<style>
+:root { --bg: #f7f7f5; --panel: #ffffff; --ink: #1d1f21; --soft: #63676c; --line: #dcdcd8; --accent: #b3261e; }
+@media (prefers-color-scheme: dark) { :root { --bg: #17181a; --panel: #202225; --ink: #ececea; --soft: #a2a6ab; --line: #363a3e; --accent: #ff8a80; } }
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; }
+body { display: flex; background: var(--bg); color: var(--ink); font: 14px/1.45 system-ui, sans-serif; }
+main { position: relative; flex: 1; min-width: 0; min-height: 0; }
+canvas { position: absolute; inset: 0; width: 100%; height: 100%; cursor: grab; touch-action: none; }
+aside { width: 360px; max-width: 100%; background: var(--panel); border-left: 1px solid var(--line); display: flex; flex-direction: column; }
+.top { padding: 16px; border-bottom: 1px solid var(--line); }
+label { display: block; font-weight: 600; margin-bottom: 6px; }
+input { width: 100%; padding: 8px 10px; font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; }
+#info { flex: 1; overflow: auto; padding: 16px; }
+h1 { font-size: 16px; margin: 0 0 4px; overflow-wrap: anywhere; }
+h2 { font-size: 13px; margin: 18px 0 4px; }
+p { margin: 0 0 8px; color: var(--soft); overflow-wrap: anywhere; }
+button.row { display: block; width: 100%; text-align: left; padding: 5px 8px; margin: 0 -8px; font: inherit; color: inherit; background: none; border: 0; border-radius: 5px; cursor: pointer; overflow-wrap: anywhere; }
+button.row:hover { background: var(--bg); }
+button.row small { color: var(--soft); display: block; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+@media (max-width: 760px) { body { flex-direction: column; } aside { width: 100%; height: 50%; border-left: 0; border-top: 1px solid var(--line); } }
+</style>
+</head>
+<body>
+<main><canvas id="map" role="img" aria-label="Map of the files. Use the search box to explore it without the picture."></canvas></main>
+<aside>
+<div class="top"><label for="find">Find a file or function</label><input id="find" type="search" autocomplete="off"></div>
+<div id="info" aria-live="polite"></div>
+</aside>
+<script id="data" type="application/json">"#
+
+const PAGE_END: str = r#"</script>
+<script>
+"use strict";
+const D = JSON.parse(document.getElementById("data").textContent);
+const canvas = document.getElementById("map"), ctx = canvas.getContext("2d");
+const info = document.getElementById("info"), find = document.getElementById("find");
+const out = D.nodes.map(() => []), into = D.nodes.map(() => []);
+for (const l of D.links) { out[l[0]].push(l); into[l[1]].push(l); }
+
+// The picture shows files; links between two files are added together.
+const files = [], fileNode = [];
+D.nodes.forEach((n, i) => { if (n[3] === 0 && n[1] >= 0) { fileNode[n[1]] = i; files.push({ node: i, group: n[4], x: 0, y: 0, vx: 0, vy: 0, size: 0, near: new Set() }); } });
+const pairs = new Map();
+for (const l of D.links) {
+  const a = D.nodes[l[0]][1], b = D.nodes[l[1]][1];
+  if (a < 0 || b < 0 || a === b) continue;
+  const key = Math.min(a, b) * files.length + Math.max(a, b);
+  pairs.set(key, (pairs.get(key) || 0) + 1);
+}
+const lines = [];
+for (const [key, count] of pairs) {
+  const a = Math.floor(key / files.length), b = key % files.length;
+  lines.push([a, b, count]); files[a].near.add(b); files[b].near.add(a);
+}
+for (const f of files) f.size = 4 + Math.sqrt(f.near.size) * 1.8;
+const color = g => "hsl(" + (g * 137.508) % 360 + " 58% 52%)";
+
+const spread = 26 * Math.sqrt(files.length + 1);
+files.forEach((f, i) => {
+  const a = f.group * 2.39996, r = spread * Math.sqrt((f.group + 1) / (D.groups.length + 1));
+  f.x = Math.cos(a) * r + Math.cos(i * 2.4) * 14; f.y = Math.sin(a) * r + Math.sin(i * 2.4) * 14;
+});
+let heat = 1, view = { x: 0, y: 0, k: 1 }, moved = false, chosen = -1, hover = -1;
+function step() {
+  const cell = 90, grid = new Map();
+  files.forEach((f, i) => { const k = Math.floor(f.x / cell) + "," + Math.floor(f.y / cell); if (!grid.has(k)) grid.set(k, []); grid.get(k).push(i); });
+  files.forEach((f, i) => {
+    const cx = Math.floor(f.x / cell), cy = Math.floor(f.y / cell);
+    for (let gx = cx - 1; gx <= cx + 1; gx++) for (let gy = cy - 1; gy <= cy + 1; gy++) for (const j of grid.get(gx + "," + gy) || []) {
+      if (j === i) continue;
+      let dx = f.x - files[j].x, dy = f.y - files[j].y;
+      if (!dx && !dy) { dx = i - j; dy = 1; }
+      const d = Math.sqrt(dx * dx + dy * dy);
+      if (d < cell) { const p = (cell - d) / d * 0.09; f.vx += dx * p; f.vy += dy * p; }
+    }
+    f.vx -= f.x * 0.006; f.vy -= f.y * 0.006;
+  });
+  for (const [a, b] of lines) {
+    const A = files[a], B = files[b], dx = B.x - A.x, dy = B.y - A.y, d = Math.sqrt(dx * dx + dy * dy) || 1;
+    // The busier file moves less; without this, a file with hundreds of links is thrown off the page.
+    const p = (d - 60) / d * 0.3 / Math.min(A.near.size, B.near.size), share = B.near.size / (A.near.size + B.near.size);
+    A.vx += dx * p * share; A.vy += dy * p * share; B.vx -= dx * p * (1 - share); B.vy -= dy * p * (1 - share);
+  }
+  for (const f of files) {
+    const fast = Math.hypot(f.vx, f.vy) / 40;
+    if (fast > 1) { f.vx /= fast; f.vy /= fast; }
+    f.x += f.vx * heat; f.y += f.vy * heat; f.vx *= 0.6; f.vy *= 0.6;
+  }
+  heat *= 0.985;
+}
+function settle() {
+  const until = performance.now() + 14;
+  while (heat > 0.03 && performance.now() < until) step();
+  if (!moved) fit();
+  draw();
+  if (heat > 0.03) setTimeout(settle, 0);
+}
+function fit() {
+  if (!files.length) return;
+  let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+  for (const f of files) { x0 = Math.min(x0, f.x); x1 = Math.max(x1, f.x); y0 = Math.min(y0, f.y); y1 = Math.max(y1, f.y); }
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  view.k = Math.min(w / (x1 - x0 + 120), h / (y1 - y0 + 90), 2.5);
+  view.x = w / 2 - (x0 + x1) / 2 * view.k; view.y = h / 2 - (y0 + y1) / 2 * view.k;
+}
+function draw() {
+  const ratio = devicePixelRatio || 1, w = canvas.clientWidth, h = canvas.clientHeight;
+  if (canvas.width !== Math.round(w * ratio) || canvas.height !== Math.round(h * ratio)) { canvas.width = Math.round(w * ratio); canvas.height = Math.round(h * ratio); }
+  const css = getComputedStyle(document.documentElement), ink = css.getPropertyValue("--ink"), back = css.getPropertyValue("--bg"), soft = css.getPropertyValue("--soft"), accent = css.getPropertyValue("--accent");
+  ctx.setTransform(ratio, 0, 0, ratio, 0, 0); ctx.clearRect(0, 0, w, h);
+  const px = f => f.x * view.k + view.x, py = f => f.y * view.k + view.y;
+  const focus = chosen >= 0 ? chosen : hover, lit = i => focus < 0 || i === focus || files[focus].near.has(i);
+  for (const [a, b, count] of lines) {
+    const on = focus >= 0 && (a === focus || b === focus);
+    ctx.globalAlpha = on ? 0.8 : focus < 0 ? 0.22 : 0.05; ctx.strokeStyle = on ? accent : soft; ctx.lineWidth = Math.min(3, 0.7 + Math.log2(count) * 0.4);
+    ctx.beginPath(); ctx.moveTo(px(files[a]), py(files[a])); ctx.lineTo(px(files[b]), py(files[b])); ctx.stroke();
+  }
+  const scale = Math.max(0.6, Math.min(1.6, view.k));
+  files.forEach((f, i) => { ctx.globalAlpha = lit(i) ? 1 : 0.18; ctx.fillStyle = color(f.group); ctx.beginPath(); ctx.arc(px(f), py(f), f.size * scale, 0, 7); ctx.fill(); if (i === chosen) { ctx.strokeStyle = ink; ctx.lineWidth = 2; ctx.stroke(); } });
+  // Names go on the most connected files first and are left out where they would overlap.
+  ctx.font = "12px system-ui, sans-serif"; ctx.textBaseline = "middle"; ctx.globalAlpha = 1; ctx.lineJoin = "round";
+  const taken = [], order = files.map((_, i) => i).filter(lit).sort((a, b) => (b === focus) - (a === focus) || files[b].size - files[a].size);
+  for (const i of order) {
+    const f = files[i], text = D.nodes[f.node][0].split("/").pop(), x = px(f) + f.size * scale + 4, y = py(f), wide = ctx.measureText(text).width;
+    if (x > w || y < 0 || y > h || x + wide < 0) continue;
+    if (taken.some(t => x < t[2] && x + wide > t[0] && y - 8 < t[3] && y + 8 > t[1])) continue;
+    taken.push([x, y - 8, x + wide, y + 8]);
+    ctx.strokeStyle = back; ctx.lineWidth = 4; ctx.strokeText(text, x, y); ctx.fillStyle = ink; ctx.fillText(text, x, y);
+  }
+}
+function at(e) {
+  const r = canvas.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top, scale = Math.max(0.6, Math.min(1.6, view.k));
+  let best = -1, near = 1e9;
+  files.forEach((f, i) => { const d = Math.hypot(f.x * view.k + view.x - x, f.y * view.k + view.y - y); if (d < f.size * scale + 5 && d < near) { near = d; best = i; } });
+  return best;
+}
+
+const el = (tag, text) => { const e = document.createElement(tag); e.textContent = text; return e; };
+const place = n => n[1] < 0 ? "package" : n[3] === 0 ? "file" : D.files[n[1]] + ":" + n[2];
+function row(i, small) { const b = el("button", D.nodes[i][0]); b.className = "row"; b.append(el("small", small || place(D.nodes[i]))); b.onclick = () => show(i); return b; }
+function list(title, rows) {
+  if (!rows.length) return;
+  info.append(el("h2", title + " (" + rows.length + ")"));
+  for (const r of rows.slice(0, 200)) info.append(row(r[0], r[1]));
+  if (rows.length > 200) info.append(el("p", "and " + (rows.length - 200) + " more"));
+}
+function show(i) {
+  const n = D.nodes[i]; chosen = n[1]; info.replaceChildren(); info.scrollTop = 0;
+  info.append(el("h1", n[0]), el("p", place(n)));
+  if (n[4] >= 0) info.append(el("p", "Group: " + D.groups[n[4]]));
+  const line = l => D.files[D.nodes[l[0]][1]] + ":" + l[3];
+  const from = r => into[i].filter(l => l[2] === r).map(l => [l[0], line(l)]), to = r => out[i].filter(l => l[2] === r).map(l => [l[1]]);
+  list("Called by", from(2)); list("Calls", to(2)); list("Extended by", from(5)); list("Extends", to(5));
+  list("Imported by", from(3).concat(from(4))); list("Contains", to(0).concat(to(1))); list("Imports", to(3)); list("Mentioned in", from(6)); list("Mentions", to(6));
+  draw();
+}
+function home() {
+  chosen = -1; info.replaceChildren();
+  info.append(el("h1", files.length + " files, " + D.nodes.filter(n => n[3] > 0 && n[3] < 4).length + " functions and classes"), el("p", "Each dot is a file. Colours show files that belong together. Click a dot to see what it uses and what uses it."));
+  const rank = D.nodes.map((_, i) => i).filter(i => D.nodes[i][3] > 0 && D.nodes[i][3] < 4).sort((a, b) => out[b].length + into[b].length - out[a].length - into[a].length || a - b).slice(0, 12);
+  list("Most connected", rank.map(i => [i])); draw();
+}
+find.oninput = () => {
+  const q = find.value.trim().toLowerCase(); if (!q) return home();
+  const hits = []; D.nodes.forEach((n, i) => { const s = n[0].toLowerCase(), k = s.indexOf(q); if (k >= 0) hits.push([i, (s === q || s.endsWith("." + q) || s.endsWith("/" + q) ? 0 : 1) * 1e6 + s.length]); });
+  hits.sort((a, b) => a[1] - b[1]); chosen = -1; info.replaceChildren();
+  if (hits.length) list("Found", hits.map(h => [h[0]])); else info.append(el("p", "Nothing has that name. Try a shorter part of it."));
+  draw();
+};
+let drag = null;
+canvas.onpointerdown = e => { drag = { x: e.clientX, y: e.clientY, far: false }; canvas.setPointerCapture(e.pointerId); };
+canvas.onpointermove = e => {
+  if (drag) {
+    const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+    if (!drag.far && Math.hypot(dx, dy) < 4) return;
+    drag.far = moved = true; view.x += dx; view.y += dy; drag.x = e.clientX; drag.y = e.clientY; draw();
+  } else { const h = at(e); if (h !== hover) { hover = h; canvas.style.cursor = h < 0 ? "grab" : "pointer"; draw(); } }
+};
+canvas.onpointerup = e => { const click = drag && !drag.far; drag = null; if (click) { const i = at(e); if (i < 0) { find.value = ""; home(); } else show(files[i].node); } };
+canvas.onpointercancel = () => { drag = null; };
+canvas.addEventListener("wheel", e => {
+  e.preventDefault(); moved = true;
+  const r = canvas.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top, k = Math.max(0.05, Math.min(8, view.k * Math.exp(-e.deltaY * 0.0015)));
+  view.x = x - (x - view.x) * k / view.k; view.y = y - (y - view.y) * k / view.k; view.k = k; draw();
+}, { passive: false });
+addEventListener("resize", () => { if (!moved) fit(); draw(); });
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", draw);
+home(); settle();
+</script>
+</body>
+</html>
+"#

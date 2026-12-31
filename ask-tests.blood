@@ -1,0 +1,87 @@
+namespace bloodmap
+
+fn guide_net(guide: str) -> Net needs { Ts } {
+    let files: Vec<FileFacts> = []
+    if parse(std.bytes.of_str(RUNNER), .Js) is .Some(a) { files.push(extract("src/runner.js", a, Js.load(.Js))) }
+    files.push(extract_document("docs/guide.md", guide))
+    files.push(extract_document("docs/setup.md", "# Setup\n\n## Install it\n\nrun\n"))
+    let p = Project.new(move files, Map.new<str, str>())
+    let edges: Vec<Vec<Edge>> = []
+    for i in 0..p.files.len() { edges.push(p.edges(i.to_u32())) }
+    Net.new(p, edges)
+}
+
+const RUNNER: str = "/** Reports a broken test. */\nfunction fail() { print() }\n\n// Writes one line.\nfunction print() {}\n\nfunction start() { fail() }\n"
+const GUIDE: str = "# Guide\n\nSee [the runner](../src/runner.js).\n\n## Retries\n\nUse `fail()`, then [install](setup.md#install-it) or [the web](https://a.b).\n\n```\n# not a heading `print`\n```\n\n### Limits\n\nnone\n\n## Other\n\nlast\n"
+
+fn guide_texts() -> Map<str, str> {
+    let m = Map.new<str, str>()
+    m.insert("src/runner.js", RUNNER.clone())
+    m.insert("docs/guide.md", GUIDE.clone())
+    m
+}
+
+test "ask: only the words that matter are kept, without their endings" {
+    assert question_words("How are the failed tests reported?") == ["fail", "test", "report"]
+    assert question_words("where is drawDiff running") == ["draw", "diff", "run"]
+    assert question_words("what does it do?").is_empty()
+}
+
+test "ask: finds a function by its comment, and says who calls it" {
+    provide { Ts } {
+        let got = guide_net(GUIDE).show_ask(guide_texts(), "how are failures reported?", 500)
+        assert got.code == 0
+        assert got.text.starts_with("Best matches, strongest first:\n\nsrc/runner.js:2  fail\n  Reports a broken test.\n  is called by: start\n  calls: print\n")
+        assert guide_net(GUIDE).show_ask(guide_texts(), "zebra", 500).code == 4
+        assert guide_net(GUIDE).show_ask(guide_texts(), "what is it?", 500).code == 4
+    }
+}
+
+test "ask: a small budget gives a short answer" {
+    provide { Ts } {
+        let got = guide_net(GUIDE).show_ask(guide_texts(), "report test line runner", 1)
+        assert got.text.contains("fail")
+        assert !got.text.contains("  start\n")
+    }
+}
+
+test "documents: headings nest, and links and names lead to files, sections and code" {
+    provide { Ts } {
+        let net = guide_net(GUIDE)
+        let found: Vec<str> = []
+        for l in net.links {
+            if l.relation == Relation.Mentions { found.push("${net.nodes[l.from.to_u64()].name} > ${net.nodes[l.to.to_u64()].name}") }
+        }
+        assert found == ["Guide > src/runner.js", "Guide.Retries > fail", "Guide.Retries > Setup.Install it"]
+        assert net.show_outline("guide.md").text == "docs/guide.md\n  1  Guide\n  5  Guide.Retries\n  13  Guide.Retries.Limits\n  17  Guide.Other\n"
+    }
+}
+
+test "documents: a section ends at the next heading of its level" {
+    provide { Ts } {
+        let text = guide_net(GUIDE).show_section(guide_texts(), "Retries").text
+        assert text.contains("not a heading") && text.contains("### Limits") && !text.contains("Other")
+    }
+}
+
+test "documents: odd Markdown is safe" {
+    for s in ["", "#", "# ", "####### seven", "[a](", "`", "[a]()", "# é `x`\n[é](é.md#é)", "```\n# a", "[a](../../../../x.md)", "## b\n# a\n### c"] {
+        let f = extract_document("a.md", s)
+        assert f.defs.len() <= 4
+    }
+}
+
+test "serve: answers in the assistant's format" {
+    provide { std.sys.Host, Ts, std.tasks.PoolTasks } {
+        assert (serve_message(".", "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}") ?? "") == "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{}}"
+        assert serve_message(".", "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") is .None
+        assert (serve_message(".", "{oops") ?? "").contains("-32700")
+        assert (serve_message(".", "{\"id\":\"a\",\"method\":\"other\"}") ?? "").contains("\"id\":\"a\",\"error\":{\"code\":-32601")
+        let start = serve_message(".", "{\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"1999-01-01\"}}") ?? ""
+        assert start.contains("\"protocolVersion\":\"2025-06-18\"")
+        let raw = std.bytes.of_str(tool_list())
+        let list = std.json.Cursor.new(raw.view_of())
+        assert list.field("tools")?.index(12)?.field("name")?.as_str()? == "groups"
+        assert (serve_message(".", "{\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"find\"}}") ?? "").contains("\"isError\":true")
+    }
+}

@@ -1,0 +1,21 @@
+# Built programs and Blood's cache
+*.exe
+*.pdb
+.blood/
+
+# Graphs written by the tools
+bloodmap-out/
+callvein-out/
+graphify-out/
+
+__pycache__/
+node_modules/
+
+# Personal files that are not part of the project
+*.mp4
+*.zip
+tmp*/
+graphify-env/
+
+# Portable Node.js and REA
+.tools/

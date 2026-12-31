@@ -1,0 +1,262 @@
+namespace bloodmap
+
+/// Words that carry no meaning in a question about code.
+const IDLE: str = " a an and any are as at be been by can code did do does file files for from function functions get gets give happen happens has have how i if in into is it its me method methods of on or our please show that the their them then there these they thing this those to us used uses using want was we what when where which who why will with work works would you your "
+
+const ENDINGS: [str; 38] = ["", "s", "es", "e", "ed", "er", "ers", "or", "ors", "ing", "ings", "ure", "ures", "ion", "ions",
+    "y", "ies", "ied", "al", "ly", "able", "ment", "ments", "ance", "ate", "ates", "ated", "ating", "ator", "ation", "ations",
+    "ize", "izes", "ized", "izing", "izer", "ive", "t"]
+
+/// The unchanging front part of a word: `failures`, `failing` and `fail` all give `fail`.
+fn stem(word: str) -> str {
+    let best = 0u64
+    for e in ENDINGS { if e.len() > best && word.ends_with(e) && e != "t" && word.len() - e.len() >= 4 { best = e.len() } }
+    let s = word[0..word.len() - best].clone()
+    // `running` gives `run`.
+    if best > 0 && s.len() >= 4 {
+        let l = s.len()
+        let c = s.byte(l - 1)
+        if c == s.byte(l - 2) && c != 115 && c != 108 { s = s[0..l - 1].clone() }
+    }
+    if best == 0 && word.len() == 4 && (word.ends_with("s") || word.ends_with("e")) { s = word[0..3].clone() }
+    s
+}
+
+fn is_letter(b: u8) -> bool { (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b >= 128 }
+fn is_upper(b: u8) -> bool { b >= 65 && b <= 90 }
+fn lower(b: u8) -> u8 { if is_upper(b) { b + 32 } else { b } }
+
+/// The words of a question worth searching for, each once.
+fn question_words(question: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    let q = "${question} "
+    for i in 0..q.len() {
+        let b = q.byte(i)
+        // `showDiff` counts as `show diff`.
+        let hump = is_upper(b) && i > 0 && is_letter(q.byte(i - 1)) && !is_upper(q.byte(i - 1))
+        if (!is_letter(b) || hump) && word.len() > 0 {
+            let w = std.bytes.Bytes.into_str_lossy(std.mem.replace(mut word, std.bytes.Bytes.new()))
+            if w.len() > 1 && !IDLE.contains(" ${w} ") {
+                let s = stem(w)
+                if !out.contains(s) { out.push(s) }
+            }
+        }
+        if is_letter(b) { word.push_byte(lower(b)) }
+    }
+    out
+}
+
+/// Adds to `hits[w]` for each word of `text` that belongs to question word `w`; gives the number of words.
+fn count_words(text: str, words: Vec<str>, weight: f64, mut hits: Vec<f64>) -> f64 {
+    let total = 0u64
+    let n = text.len()
+    let i = 0u64
+    while i < n {
+        if !is_letter(text.byte(i)) { i = i + 1; continue }
+        // One word: up to a non-letter, or a capital after a small letter, or before `Xy`.
+        let end = i + 1
+        while end < n && is_letter(text.byte(end)) {
+            if is_upper(text.byte(end)) {
+                if !is_upper(text.byte(end - 1)) { break }
+                if end + 1 < n && is_letter(text.byte(end + 1)) && !is_upper(text.byte(end + 1)) { break }
+            }
+            end = end + 1
+        }
+        total = total + 1
+        for w in 0..words.len() {
+            let l = words[w].len()
+            if end - i < l || end - i > l + 7 { continue }
+            let same = true
+            for c in 0..l { if lower(text.byte(i + c)) != words[w].byte(c) { same = false; break } }
+            if !same { continue }
+            let rest = i + l
+            // `run` also means `running`.
+            if end > rest + 1 && lower(text.byte(rest)) == words[w].byte(l - 1) && is_ending(text, rest + 1, end) { rest = end }
+            if rest == end || is_ending(text, rest, end) { hits[w] = hits[w] + weight }
+        }
+        i = end
+    }
+    total.to_f64()
+}
+
+fn is_ending(text: str, from: u64, to: u64) -> bool {
+    for e in ENDINGS {
+        if e.len() != to - from { continue }
+        let same = true
+        for c in 0..e.len() { if lower(text.byte(from + c)) != e.byte(c) { same = false; break } }
+        if same { return true }
+    }
+    false
+}
+
+fn is_comment(line: str) -> bool {
+    line.starts_with("//") || line.starts_with("*") || line.starts_with("/*") || line.starts_with("#")
+        || line.starts_with("\"\"\"") || line.starts_with("'''") || line.starts_with("@")
+}
+
+fn about_tests(path: str) -> bool {
+    let p = "/${std.text.ascii_lower_str(path)}"
+    p.contains("/test") || p.contains("/spec") || p.contains("_test.") || p.contains(".test.") || p.contains(".spec.")
+        || p.contains("/__tests__/") || p.contains("/fixtures/")
+}
+
+struct Match { n: u32, score: f64, note: str }
+
+/// The first sentence written about something: the comment above it, or the text just inside it.
+fn first_words(lines: Vec<str>, from: u64, at: u64, to: u64) -> str {
+    let i = from
+    while i < std.num.min(to, at + 6) {
+        let line = lines[i].trim()
+        let first = i
+        i = i + 1
+        if first == at || line.starts_with("@") || !(is_comment(line) || first > at && line.starts_with("r\"\"\"")) { continue }
+        let bare = line.replace("/**", "").replace("/*", "").replace("*/", "").replace("///", "").replace("//", "")
+            .replace("\"\"\"", "").replace("'''", "").trim()
+        while bare.starts_with("*") || bare.starts_with("#") || bare.starts_with("!") { bare = bare[1..bare.len()].trim() }
+        if bare.len() > 3 && !bare.starts_with("@") && !bare.starts_with("eslint") { return bare }
+    }
+    ""
+}
+
+fn shorten(s: str, most: u64) -> str {
+    if s.len() <= most { return s.clone() }
+    let end = most
+    // Never cut a letter in half.
+    while end > 0 && s.byte(end) >= 128 && s.byte(end) < 192 { end = end - 1 }
+    "${s[0..end]}..."
+}
+
+/// Everything on the map scored against a question, best first.
+fn Net.search(net: Net, texts: Map<str, str>, question: str) -> Vec<Match> {
+    let words = question_words(question)
+    let out: Vec<Match> = []
+    if words.is_empty() { return out }
+    let count = net.nodes.len()
+    let hits: Vec<Vec<f64>> = []
+    let sizes: Vec<f64> = []
+    let notes: Vec<str> = []
+    let i = 0u64
+    while i < count {
+        // The nodes of one file follow each other.
+        let file = net.nodes[i].file.clone()
+        let end = i + 1
+        while end < count && !net.nodes[i].external && net.nodes[end].file == file { end = end + 1 }
+        let lines = if net.nodes[i].external { "".lines() } else { (texts.lookup(file) ?? "").lines() }
+        // Each part owns the lines from the comment above it to the start of the next part.
+        let starts: Vec<u64> = []
+        for n in i..end {
+            let at = if n == i { 0 } else { std.num.min(net.nodes[n].line.to_u64() - 1, lines.len()) }
+            if n > i { while at > 0 && is_comment(lines[at - 1].trim()) { at = at - 1 } }
+            starts.push(at)
+        }
+        let order: Vec<u64> = starts.clone()
+        order.push(lines.len())
+        order.sort()
+        for n in i..end {
+            let node = net.nodes[n]
+            let h = Vec.filled<f64>(words.len(), 0.0)
+            let from = starts[n - i]
+            let to = lines.len()
+            for o in order { if o > from { to = o; break } }
+            let own = if n == i { from } else { std.num.min(node.line.to_u64() - 1, lines.len()) }
+            let size = 0.0
+            for l in from..to {
+                let line = lines[l]
+                size = size + count_words(line, words, if l < own { 3.0 } else { 1.0 }, mut h)
+            }
+            let _ = count_words(node.label, words, 8.0, mut h)
+            if node.name != node.label { let _ = count_words(node.name, words, 2.0, mut h) }
+            if node.kind != DefKind.File { let _ = count_words(node.file, words, 1.5, mut h) }
+            hits.push(h)
+            sizes.push(size)
+            notes.push(if node.kind == DefKind.File { "" } else { first_words(lines, from, own, to) })
+        }
+        i = end
+    }
+    let average = 1.0
+    for s in sizes { average = average + s / count.to_f64() }
+    let rare: Vec<f64> = []
+    for w in 0..words.len() {
+        let df: f64 = 0.0
+        let zero: f64 = 0.0
+        for h in hits { if h[w] > zero { df = df + 1.0 } }
+        rare.push(std.f64.ln(1.0 + (count.to_f64() - df + 0.5) / (df + 0.5)))
+    }
+    let tests = false
+    for w in words { if w == "test" || w == "spec" { tests = true } }
+    let scores: Vec<f64> = []
+    for n in 0..count {
+        let score = 0.0
+        let matched = 0.0
+        let weight = 0.0
+        for w in 0..words.len() {
+            weight = weight + rare[w]
+            let tf = hits[n][w]
+            if tf == 0.0 { continue }
+            matched = matched + rare[w]
+            score = score + rare[w] * tf * 2.2 / (tf + 1.2 * (0.4 + 0.6 * sizes[n] / average))
+        }
+        // Matching the whole question beats matching one word of it many times.
+        if weight > 0.0 { score = score * (0.4 + 0.6 * matched / weight) }
+        if !tests && about_tests(net.nodes[n].file) { score = score * 0.5 }
+        if net.nodes[n].external { score = score * 0.5 }
+        scores.push(score)
+    }
+    for n in 0..count {
+        if scores[n] <= 0.0 { continue }
+        // Being used by other good matches is a hint too.
+        let near = 0.0
+        for l in net.into[n] {
+            let link = net.links[l.to_u64()]
+            if link.relation == Relation.Calls && scores[link.from.to_u64()] > near { near = scores[link.from.to_u64()] }
+        }
+        out.push(Match { n: n.to_u32(), score: scores[n] + near * 0.1, note: notes[n].clone() })
+    }
+    out.sort_by_key { m => 1_000_000_000_000u64 - (m.score * 1_000_000.0).to_u64() }
+    move out
+}
+
+fn Net.names_of(net: Net, n: u32, relation: Relation, back: bool) -> str {
+    let all: Vec<str> = []
+    let starts: Vec<u32> = if back { net.with_constructor(n) } else { [n] }
+    for s in starts {
+        for l in (if back { net.into[s.to_u64()].clone() } else { net.out[s.to_u64()].clone() }) {
+            let link = net.links[l.to_u64()]
+            if link.relation != relation { continue }
+            let other = net.nodes[(if back { link.from } else { link.to }).to_u64()]
+            let name = other.name.clone()
+            if !all.contains(name) { all.push(name) }
+        }
+    }
+    let shown = std.text.join(all.slice(0, std.num.min(all.len(), 6)), ", ")
+    if all.len() > 6 { "${shown} and ${all.len() - 6} more" } else { shown }
+}
+
+/// The parts of the project that best fit a question in plain words, and how they connect.
+/// `budget` is about how many tokens the answer may take.
+fn Net.show_ask(net: Net, texts: Map<str, str>, question: str, budget: u64) -> Answer {
+    if question_words(question).is_empty() {
+        return Answer { text: "Ask with a word or two about the code, such as: how are failed tests reported?\n", code: 4 }
+    }
+    let found = net.search(texts, question)
+    if found.is_empty() { return Answer { text: "Nothing on the map fits that question. Try other words.\n", code: 4 } }
+    let text = "Best matches, strongest first:\n"
+    let shown = 0u64
+    for m in found {
+        if m.score < found[0].score * 0.2 || shown >= 40 { break }
+        let part = "\n${net.where_is(m.n)}\n"
+        if !m.note.is_empty() { part.push("  ${shorten(m.note, 160)}\n") }
+        // Later matches get one line each, so more of them fit.
+        if shown < 12 {
+            for (r, back) in [(Relation.Calls, true), (Relation.Calls, false), (Relation.Inherits, false), (Relation.Mentions, true), (Relation.Mentions, false)] {
+                let names = net.names_of(m.n, r, back)
+                if !names.is_empty() { part.push("  ${r.verb(!back)}: ${names}\n") }
+            }
+        }
+        if (text.len() + part.len()) / 4 > budget && shown > 0 { break }
+        text.push(part)
+        shown = shown + 1
+    }
+    answer(move text)
+}

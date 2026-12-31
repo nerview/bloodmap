@@ -1,0 +1,447 @@
+namespace bloodmap
+
+/// One dot on the map. `name` is the full name, such as `Runner.fail`; for a file it is the path.
+pub struct Dot { id: str, name: str, label: str, file: str, line: u32, kind: DefKind, external: bool }
+
+@derive(Copy)
+pub struct Link { from: u32, to: u32, relation: Relation, line: u32 }
+
+/// The whole map in memory. `out[n]` and `into[n]` hold positions in `links`.
+pub struct Net { nodes: Vec<Dot>, links: Vec<Link>, out: Vec<Vec<u32>>, into: Vec<Vec<u32>> }
+
+pub fn Net.new(p: Project, edges: Vec<Vec<Edge>>) -> Net {
+    let nodes: Vec<Dot> = []
+    let first: Vec<u32> = []
+    for f in p.files {
+        first.push(nodes.len().to_u32())
+        let names = ids(f)
+        for d in 0..f.defs.len() {
+            let def = f.defs[d]
+            let name = if d == 0 { f.path.clone() } else { names[d][f.path.len() + 2..names[d].len()].clone() }
+            nodes.push(Dot {
+                id: names[d].clone(), name, label: label(def), file: f.path.clone(), line: def.line,
+                kind: def.kind, external: false,
+            })
+        }
+    }
+    let links: Vec<Link> = []
+    let external = Map.new<str, u32>()
+    for row in edges {
+        for e in row {
+            let to = if e.to_file != NONE { first[e.to_file.to_u64()] + e.to } else {
+                match external.lookup(e.external) {
+                    .Some(n) => n,
+                    .None => {
+                        let n = nodes.len().to_u32()
+                        external.insert(e.external.clone(), n)
+                        nodes.push(Dot {
+                            id: "external:${e.external}", name: e.external.clone(), label: e.external.clone(),
+                            file: "", line: 0, kind: .File, external: true,
+                        })
+                        n
+                    },
+                }
+            }
+            links.push(Link { from: first[e.file.to_u64()] + e.from, to, relation: e.relation, line: e.line })
+        }
+    }
+    for l in mention_links(p, nodes, first) { links.push(l) }
+    let out: Vec<Vec<u32>> = []
+    let into: Vec<Vec<u32>> = []
+    for _ in nodes {
+        out.push([])
+        into.push([])
+    }
+    for i in 0..links.len() {
+        out[links[i].from.to_u64()].push(i.to_u32())
+        into[links[i].to.to_u64()].push(i.to_u32())
+    }
+    Net { nodes: move nodes, links: move links, out: move out, into: move into }
+}
+
+fn Net.degree(net: Net, n: u32) -> u64 { net.out[n.to_u64()].len() + net.into[n.to_u64()].len() }
+
+/// Positions of the most connected first; ties keep map order.
+fn Net.by_degree(net: Net, move among: Vec<u32>) -> Vec<u32> {
+    among.sort_by_key { n => (0xffff_ffffu64 - net.degree(n)) * 0x1_0000_0000u64 + n.to_u64() }
+    move among
+}
+
+fn Net.where_is(net: Net, n: u32) -> str {
+    let node = net.nodes[n.to_u64()]
+    if node.external { "(package)  ${node.name}" }
+    else if node.kind == DefKind.File { node.file.clone() }
+    else { "${node.file}:${node.line}  ${node.name}" }
+}
+
+/// What a command prints, and its exit code: 0 answered, 3 the name fits several things, 4 nothing found.
+pub struct Answer { text: str, code: u8 }
+
+fn answer(move text: str) -> Answer { Answer { text: move text, code: 0 } }
+
+/// Everything called `name`: a file, `fail`, `Runner.fail` or `runner.js:fail`.
+pub fn Net.find(net: Net, name: str) -> Vec<u32> {
+    let want = name.replace("()", "").replace("\\", "/")
+    if want.starts_with("./") { want = want[2..want.len()].clone() }
+    if want.starts_with(".") && !want.contains("/") { want = want[1..want.len()].clone() }
+    if want.is_empty() { return [] }
+    let whole = net.find_in("", want)
+    if !whole.is_empty() { return move whole }
+    // `runner.js:fail`: the part before the first colon is a file.
+    let colon = try { want.find(":")? } catch { _ => return [] }
+    net.find_in(want[0..colon].clone(), want[colon + 1..want.len()].clone())
+}
+
+fn Net.find_in(net: Net, within: str, want: str) -> Vec<u32> {
+    if want.is_empty() { return [] }
+    let exact: Vec<u32> = []
+    let files: Vec<u32> = []
+    let ends: Vec<u32> = []
+    let loose: Vec<u32> = []
+    let folded = std.text.ascii_lower_str(want)
+    for i in 0..net.nodes.len() {
+        let node = net.nodes[i]
+        let n = i.to_u32()
+        if !within.is_empty() && node.file != within && !node.file.ends_with("/${within}") { continue }
+        if node.id == want || node.name == want { exact.push(n) }
+        else if node.kind == DefKind.File && !node.external {
+            if node.file.ends_with("/${want}") { files.push(n) }
+        } else if node.name.ends_with(".${want}") { ends.push(n) }
+        else if std.text.ascii_lower_str(node.name) == folded { loose.push(n) }
+    }
+    if !exact.is_empty() {
+        // `fail` also means `Runner.fail`.
+        for n in ends { exact.push(n) }
+        return move exact
+    }
+    if !files.is_empty() { return move files }
+    if !ends.is_empty() { return move ends }
+    move loose
+}
+
+fn Net.missing(net: Net, name: str) -> Answer {
+    let near: Vec<u32> = []
+    let folded = std.text.ascii_lower_str(name.replace("()", ""))
+    if !folded.is_empty() {
+        for i in 0..net.nodes.len() {
+            if near.len() < 8 && std.text.ascii_lower_str(net.nodes[i].name).contains(folded) { near.push(i.to_u32()) }
+        }
+    }
+    let text = "Nothing on the map is called \"${name}\".\n"
+    if !near.is_empty() {
+        text.push("Did you mean:\n")
+        for n in near { text.push("  ${net.where_is(n)}\n") }
+    }
+    Answer { text, code: 4 }
+}
+
+fn Net.unclear(net: Net, name: str, found: Vec<u32>) -> Answer {
+    let text = "\"${name}\" fits ${found.len()} things. Name one of them, such as FILE:NAME:\n"
+    for n in found { text.push("  ${net.where_is(n)}\n") }
+    Answer { text, code: 3 }
+}
+
+/// A class, together with its constructor, because `new A()` runs the constructor.
+fn Net.with_constructor(net: Net, n: u32) -> Vec<u32> {
+    let all: Vec<u32> = [n]
+    if net.nodes[n.to_u64()].kind == DefKind.Class {
+        for l in net.out[n.to_u64()] {
+            let link = net.links[l.to_u64()]
+            if link.relation == Relation.Method && net.nodes[link.to.to_u64()].label == ".constructor()"
+                || link.relation == Relation.Method && net.nodes[link.to.to_u64()].label == ".__init__()" { all.push(link.to) }
+        }
+    }
+    move all
+}
+
+pub fn Net.show_find(net: Net, name: str) -> Answer {
+    let found = net.find(name)
+    if found.is_empty() { return net.missing(name) }
+    let text = ""
+    for n in found { text.push("${net.where_is(n)}\n") }
+    answer(move text)
+}
+
+/// Links into (`back`) or out of `n` with this relation, as "file:line  name" rows.
+fn Net.rows(net: Net, n: u32, relation: Relation, back: bool) -> Vec<str> {
+    let rows: Vec<str> = []
+    let starts: Vec<u32> = [n]
+    if back { starts = net.with_constructor(n) }
+    for s in starts {
+        for l in (if back { net.into[s.to_u64()].clone() } else { net.out[s.to_u64()].clone() }) {
+            let link = net.links[l.to_u64()]
+            if link.relation != relation { continue }
+            let other = if back { link.from } else { link.to }
+            let file = net.nodes[link.from.to_u64()].file.clone()
+            let name = net.nodes[other.to_u64()].name.clone()
+            let place = net.nodes[other.to_u64()]
+            let at = if back || place.external || place.kind == DefKind.File { "" } else { "  (${place.file}:${place.line})" }
+            // For a whole file, the place already says its name.
+            let shown = if back && place.kind == DefKind.File { "" } else { "  ${name}${at}" }
+            rows.push("${file}:${link.line}${shown}")
+        }
+    }
+    move rows
+}
+
+fn Net.listing(net: Net, name: str, relation: Relation, back: bool, title: str, none: str) -> Answer {
+    let found = net.find(name)
+    if found.is_empty() { return net.missing(name) }
+    let text = ""
+    for n in found {
+        let rows = net.rows(n, relation, back)
+        text.push("${net.where_is(n)}\n")
+        if rows.is_empty() { text.push("  ${none}\n") } else {
+            text.push("  ${title} ${rows.len()}:\n")
+            for r in rows { text.push("    ${r}\n") }
+        }
+    }
+    answer(move text)
+}
+
+pub fn Net.show_callers(net: Net, name: str) -> Answer {
+    net.listing(name, .Calls, true, "called by", "no callers found")
+}
+
+pub fn Net.show_callees(net: Net, name: str) -> Answer {
+    net.listing(name, .Calls, false, "calls", "calls nothing on the map")
+}
+
+pub fn Net.show_importers(net: Net, name: str) -> Answer {
+    let files: Vec<u32> = []
+    for n in net.find(name) { if net.nodes[n.to_u64()].kind == DefKind.File { files.push(n) } }
+    if files.is_empty() { return net.missing(name) }
+    let text = ""
+    for n in files {
+        let rows = net.rows(n, .ImportsFrom, true)
+        text.push("${net.where_is(n)}\n")
+        text.push(if rows.is_empty() { "  no file imports it\n" } else { "  imported by ${rows.len()}:\n" })
+        for r in rows { text.push("    ${r}\n") }
+    }
+    answer(move text)
+}
+
+pub fn Net.show_outline(net: Net, name: str) -> Answer {
+    let files: Vec<u32> = []
+    for n in net.find(name) {
+        if net.nodes[n.to_u64()].kind == DefKind.File && !net.nodes[n.to_u64()].external { files.push(n) }
+    }
+    if files.is_empty() { return net.missing(name) }
+    let text = ""
+    for n in files {
+        let file = net.nodes[n.to_u64()].file.clone()
+        text.push("${file}\n")
+        for i in n.to_u64() + 1..net.nodes.len() {
+            let node = net.nodes[i]
+            if node.file != file { break }
+            text.push("  ${node.line}  ${node.name}\n")
+        }
+    }
+    answer(move text)
+}
+
+/// Steps from `a` to `b`. Follows calls first; if none lead there, any link in either direction.
+pub fn Net.show_path(net: Net, a: str, b: str) -> Answer {
+    let from = net.find(a)
+    if from.is_empty() { return net.missing(a) }
+    if from.len() > 1 { return net.unclear(a, from) }
+    let to = net.find(b)
+    if to.is_empty() { return net.missing(b) }
+    if to.len() > 1 { return net.unclear(b, to) }
+    for loose in [false, true] {
+        let steps = net.path(from[0], net.with_constructor(to[0]), loose)
+        if steps.is_empty() && from[0] != to[0] { continue }
+        let text = "${net.where_is(from[0])}\n"
+        let at = from[0]
+        for l in steps {
+            let link = net.links[l.to_u64()]
+            let forward = link.from == at
+            at = if forward { link.to } else { link.from }
+            text.push("  ${link.relation.verb(forward)}  ${net.where_is(at)}\n")
+        }
+        return answer(move text)
+    }
+    Answer { text: "Nothing connects \"${a}\" to \"${b}\".\n", code: 4 }
+}
+
+fn Relation.verb(r: Relation, forward: bool) -> str {
+    match r {
+        .Contains => if forward { "contains" } else { "is inside" },
+        .Method => if forward { "has method" } else { "is a method of" },
+        .Calls => if forward { "calls" } else { "is called by" },
+        .ImportsFrom | .Imports => if forward { "imports" } else { "is imported by" },
+        .Inherits => if forward { "extends" } else { "is extended by" },
+        .Mentions => if forward { "mentions" } else { "is mentioned in" },
+    }
+}
+
+/// Shortest list of links from `a` to any of `goals`, or empty.
+fn Net.path(net: Net, a: u32, goals: Vec<u32>, loose: bool) -> Vec<u32> {
+    // The link that first reached each node, and the node it came from.
+    let came = Vec.filled<u32>(net.nodes.len(), NONE)
+    let prev = Vec.filled<u32>(net.nodes.len(), NONE)
+    let seen = Vec.filled<bool>(net.nodes.len(), false)
+    let queue: Vec<u32> = [a]
+    seen[a.to_u64()] = true
+    let at = 0u64
+    while at < queue.len() {
+        let n = queue[at]
+        at = at + 1
+        if n != a && goals.contains(n) {
+            let steps: Vec<u32> = []
+            let back = n
+            while back != a {
+                steps.push(came[back.to_u64()])
+                back = prev[back.to_u64()]
+            }
+            let ordered: Vec<u32> = []
+            for i in 0..steps.len() { ordered.push(steps[steps.len() - 1 - i]) }
+            return move ordered
+        }
+        for l in net.out[n.to_u64()] {
+            let link = net.links[l.to_u64()]
+            if (loose || link.relation == Relation.Calls) && !seen[link.to.to_u64()] {
+                seen[link.to.to_u64()] = true
+                came[link.to.to_u64()] = l
+                prev[link.to.to_u64()] = n
+                queue.push(link.to)
+            }
+        }
+        if !loose { continue }
+        for l in net.into[n.to_u64()] {
+            let link = net.links[l.to_u64()]
+            if !seen[link.from.to_u64()] {
+                seen[link.from.to_u64()] = true
+                came[link.from.to_u64()] = l
+                prev[link.from.to_u64()] = n
+                queue.push(link.from)
+            }
+        }
+    }
+    []
+}
+
+/// What could break if `name` changes: everything that calls, imports or extends it, step by step.
+pub fn Net.show_affected(net: Net, name: str, depth: u64) -> Answer {
+    let found = net.find(name)
+    if found.is_empty() { return net.missing(name) }
+    if found.len() > 1 { return net.unclear(name, found) }
+    let seen = Vec.filled<bool>(net.nodes.len(), false)
+    let layer = net.with_constructor(found[0])
+    for n in layer { seen[n.to_u64()] = true }
+    let text = "${net.where_is(found[0])}\n"
+    let total = 0u64
+    for step in 1..depth + 1 {
+        let next: Vec<u32> = []
+        for n in layer {
+            for l in net.into[n.to_u64()] {
+                let link = net.links[l.to_u64()]
+                if link.relation == Relation.Contains || link.relation == Relation.Method || link.relation == Relation.Mentions { continue }
+                if seen[link.from.to_u64()] { continue }
+                seen[link.from.to_u64()] = true
+                next.push(link.from)
+            }
+        }
+        if next.is_empty() { break }
+        total = total + next.len()
+        text.push("  ${step} step${if step == 1 { "" } else { "s" }} away (${next.len()}):\n")
+        for n in next { text.push("    ${net.where_is(n)}\n") }
+        layer = move next
+    }
+    if total == 0 { text.push("  nothing on the map uses it\n") }
+    answer(move text)
+}
+
+fn Net.hubs(net: Net, top: u64) -> Vec<u32> {
+    let among: Vec<u32> = []
+    for i in 0..net.nodes.len() {
+        if net.nodes[i].kind != DefKind.File && net.nodes[i].kind != DefKind.Section { among.push(i.to_u32()) }
+    }
+    let ranked = net.by_degree(move among)
+    ranked.slice(0, std.num.min(top, ranked.len()))
+}
+
+pub fn Net.show_hubs(net: Net, top: u64) -> Answer {
+    let text = ""
+    for n in net.hubs(top) { text.push("${net.degree(n)} links  ${net.where_is(n)}\n") }
+    answer(if text.is_empty() { "The map is empty.\n" } else { move text })
+}
+
+/// For each file in an import loop, its shortest loop. The same loop is listed once.
+pub fn Net.cycles(net: Net) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = []
+    let known = Set.new<str>()
+    for s in 0..net.nodes.len() {
+        if net.nodes[s].kind != DefKind.File || net.nodes[s].external { continue }
+        let start = s.to_u32()
+        let came = Map.new<u32, u32>()
+        let queue: Vec<u32> = [start]
+        let at = 0u64
+        let last = NONE
+        while at < queue.len() && last == NONE {
+            let n = queue[at]
+            at = at + 1
+            for l in net.out[n.to_u64()] {
+                let link = net.links[l.to_u64()]
+                if link.relation != Relation.ImportsFrom || net.nodes[link.to.to_u64()].external { continue }
+                if link.to == start { last = n; break }
+                if !came.contains(link.to) {
+                    came.insert(link.to, n)
+                    queue.push(link.to)
+                }
+            }
+        }
+        if last == NONE { continue }
+        let loop_files: Vec<u32> = []
+        while last != start {
+            loop_files.push(last)
+            last = came.lookup(last) ?? start
+        }
+        loop_files.push(start)
+        let ordered: Vec<u32> = []
+        for i in 0..loop_files.len() { ordered.push(loop_files[loop_files.len() - 1 - i]) }
+        let sorted = ordered.clone()
+        sorted.sort()
+        let key = ""
+        for n in sorted { key.push("${n} ") }
+        if known.insert(key) { out.push(ordered) }
+    }
+    move out
+}
+
+fn Net.cycle_text(net: Net, c: Vec<u32>) -> str {
+    let names: Vec<str> = []
+    for n in c { names.push(net.nodes[n.to_u64()].file.clone()) }
+    names.push(net.nodes[c[0].to_u64()].file.clone())
+    std.text.join(names, " -> ")
+}
+
+pub fn Net.show_cycles(net: Net) -> Answer {
+    let text = ""
+    for c in net.cycles() { text.push("${net.cycle_text(c)}\n") }
+    answer(if text.is_empty() { "No files import each other in a loop.\n" } else { move text })
+}
+
+/// Everything known about one thing.
+pub fn Net.show_explain(net: Net, name: str, groups: Groups) -> Answer {
+    let found = net.find(name)
+    if found.is_empty() { return net.missing(name) }
+    if found.len() > 1 { return net.unclear(name, found) }
+    let n = found[0]
+    let node = net.nodes[n.to_u64()]
+    let kind = if node.external { "package" } else {
+        match node.kind { .File => "file", .Class => "class", .Function => "function", .Method => "method", .Section => "section" }
+    }
+    let text = "${net.where_is(n)}\n  kind: ${kind}\n"
+    if groups.of[n.to_u64()] != NONE { text.push("  group: ${groups.names[groups.of[n.to_u64()].to_u64()]}\n") }
+    for forward in [false, true] {
+        for r in [Relation.Calls, Relation.Inherits, Relation.ImportsFrom, Relation.Imports, Relation.Contains, Relation.Method, Relation.Mentions] {
+            let rows = net.rows(n, r, !forward)
+            if rows.is_empty() { continue }
+            text.push("  ${r.verb(forward)} (${rows.len()}):\n")
+            for i in 0..std.num.min(rows.len(), 20) { text.push("    ${rows[i]}\n") }
+            if rows.len() > 20 { text.push("    and ${rows.len() - 20} more\n") }
+        }
+    }
+    answer(move text)
+}

@@ -1,0 +1,494 @@
+namespace bloodmap
+
+/// A definition or object somewhere in the project.
+@derive(Copy, Eq)
+pub enum Target {
+    Nothing
+    Def { file: u32, d: u32 }
+    Instance { file: u32, d: u32 }
+    Object { file: u32, o: u32 }
+    Module { file: u32 }
+    /// Python: every parent of a class, for `super()`.
+    Parents { file: u32, d: u32 }
+}
+
+@derive(Copy, Eq, Hash)
+struct Slot { file: u32, group: u32, index: u32 }
+
+@derive(Copy)
+struct Ref { file: u32, val: u32 }
+
+@derive(Copy, Eq)
+pub enum Relation { Contains, Method, Calls, ImportsFrom, Imports, Inherits, Mentions }
+
+/// `to_file == NONE` means an external package, named by `external`.
+pub struct Edge {
+    relation: Relation, file: u32, from: u32, to_file: u32, to: u32, line: u32, external: str,
+}
+
+pub struct Project {
+    files: Vec<FileFacts>
+    systems: SystemIndex
+    /// `targets[file][import]` is the imported file, or `NONE`.
+    targets: Vec<Vec<u32>>
+    added: Map<Slot, Map<str, Ref>>
+    /// `gives[file][def]` is what calling that definition gives back.
+    gives: Vec<Vec<Target>>
+    by_path: Map<str, u32>
+    /// Python: the folder that holds each top-level package.
+    packages: Map<str, str>
+    /// Python: the classes built directly on a class.
+    children: Map<(u32, u32), Vec<(u32, u32)>>
+}
+
+const MAX_DEPTH: u32 = 32
+
+/// Python variables can have many possible values. Trying a second one uses up more depth,
+/// so code that keeps pointing at itself cannot double the work at every step.
+const SECOND_TRY: u32 = 4
+
+/// `mains` maps a folder holding a `package.json` ("" or "lib/") to its `main` file.
+pub fn Project.new(move files: Vec<FileFacts>, mains: Map<str, str>) -> Project {
+    let by_path = Map.new<str, u32>()
+    for i in 0..files.len() { by_path.insert(files[i].path.clone(), i.to_u32()) }
+    let packages = python_packages(files, by_path, mains)
+    let targets: Vec<Vec<u32>> = []
+    for f in files {
+        let row: Vec<u32> = []
+        for m in f.imports { row.push(if f.python { resolve_python(by_path, packages, f.path, m.spec) }
+                else { resolve(by_path, mains, f.path, m.spec) }) }
+        targets.push(row)
+    }
+    let systems = index_systems(files, mains)
+    let p = Project { files: move files, systems: move systems, targets: move targets, added: Map.new<Slot, Map<str, Ref>>(), gives: [],
+        by_path: move by_path, packages: move packages,
+        children: Map.new<(u32, u32), Vec<(u32, u32)>>() }
+    for f in p.files { p.gives.push(Vec.filled<Target>(f.defs.len(), .Nothing)) }
+    p.find_children()
+    // Each round lets a result pass through one more function.
+    for _ in 0..3 { p.apply_returns() }
+    p.apply_assignments()
+    for _ in 0..3 { p.apply_returns() }
+    move p
+}
+
+/// Finds the project file a relative import names, trying the usual endings.
+fn resolve(by_path: Map<str, u32>, mains: Map<str, str>, from: str, spec: str) -> u32 {
+    if !spec.starts_with(".") { return NONE }
+    let dir = from[0..from.len() - file_name(from).len()].clone()
+    let base = std.path.normalize("${dir}${spec}")
+    if by_path.lookup(base) is .Some(i) { return i }
+    let root = base == "."
+    let folder = if root { "" } else { "${base}/" }
+    if mains.lookup(folder) is .Some(main) {
+        let i = with_endings(by_path, std.path.normalize("${folder}${main}"))
+        if i != NONE { return i }
+    }
+    with_endings(by_path, base)
+}
+
+fn with_endings(by_path: Map<str, u32>, base: str) -> u32 {
+    let root = base == "."
+    // TypeScript files are often imported by the name of the JavaScript they become.
+    let source = base.clone()
+    for end in [".js", ".mjs", ".cjs", ".jsx"] {
+        if base.ends_with(end) { source = "${base[0..base.len() - end.len()]}${end.replace("js", "ts")}" }
+    }
+    if source != base {
+        if by_path.lookup(source) is .Some(i) { return i }
+        if source.ends_with(".ts") {
+            if by_path.lookup("${source}x") is .Some(i) { return i }
+        }
+    }
+    for end in ["", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".mts", ".cts",
+        "/index.js", "/index.mjs", "/index.cjs", "/index.jsx", "/index.ts", "/index.tsx"] {
+        let path = if root && end.starts_with("/") { end[1..end.len()].clone() } else { "${base}${end}" }
+        if by_path.lookup(path) is .Some(i) { return i }
+    }
+    NONE
+}
+
+/// Python: where each top-level package lives, for projects that keep code in `src/` or deeper.
+/// `mains` holds the project folder's own name under "/", in case the project is itself a package.
+fn python_packages(files: Vec<FileFacts>, by_path: Map<str, u32>, mains: Map<str, str>) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    for f in files {
+        if !f.path.ends_with("/__init__.py") { continue }
+        let dir = f.path[0..f.path.len() - 12].clone()
+        let name = file_name(dir)
+        let home = dir[0..dir.len() - name.len()].clone()
+        if !by_path.contains("${home}__init__.py") && !out.contains(name) { out.insert(name, home) }
+    }
+    if by_path.contains("__init__.py") {
+        if mains.lookup("/") is .Some(name) { out.insert(name, "/") }
+    }
+    out
+}
+
+/// Finds the project file a Python import names.
+fn resolve_python(by_path: Map<str, u32>, packages: Map<str, str>, from: str, spec: str) -> u32 {
+    let dir = from[0..from.len() - file_name(from).len()].clone()
+    let dots = 0u64
+    while dots < spec.len() && spec.byte(dots) == 46 { dots = dots + 1 }
+    let rest = spec[dots..spec.len()].clone().replace(".", "/")
+    if dots > 0 {
+        for _ in 1..dots { dir = parent_folder(dir) }
+        return python_file(by_path, dir, rest)
+    }
+    // Next to this file or in a folder above it, except inside packages.
+    for _ in 0..64 {
+        if !by_path.contains("${dir}__init__.py") {
+            let i = python_file(by_path, dir, rest)
+            if i != NONE { return i }
+        }
+        if dir.is_empty() { break }
+        dir = parent_folder(dir)
+    }
+    let i = python_file(by_path, "src/", rest)
+    if i != NONE { return i }
+    let top = std.text.split(rest, "/")[0].clone()
+    if packages.lookup(top) is .Some(home) {
+        if home == "/" {
+            return python_file(by_path, "", if rest.len() > top.len() { rest[top.len() + 1..rest.len()].clone() } else { "" })
+        }
+        return python_file(by_path, home, rest)
+    }
+    NONE
+}
+
+fn parent_folder(dir: str) -> str {
+    if dir.is_empty() { return "" }
+    let bare = dir[0..dir.len() - 1].clone()
+    bare[0..bare.len() - file_name(bare).len()].clone()
+}
+
+fn python_file(by_path: Map<str, u32>, dir: str, rest: str) -> u32 {
+    if rest.is_empty() { return by_path.lookup("${dir}__init__.py") ?? NONE }
+    if by_path.lookup("${dir}${rest}/__init__.py") is .Some(i) { return i }
+    by_path.lookup("${dir}${rest}.py") ?? NONE
+}
+
+fn Project.apply_returns(mut p: Project) {
+    for i in 0..p.files.len() {
+        for d in 0..p.files[i].defs.len() {
+            if p.gives[i][d] != Target.Nothing { continue }
+            let t = p.eval(i.to_u32(), p.files[i].returns[d], 0)
+            p.gives[i][d] = t
+        }
+    }
+}
+
+/// Records every `x.name = value`, so later lookups can see it.
+fn Project.apply_assignments(mut p: Project) {
+    for i in 0..p.files.len() {
+        for n in 0..p.files[i].assigns.len() {
+            let file = i.to_u32()
+            let base = p.files[i].assigns[n].base
+            let slot = match p.eval(file, base, 0) {
+                .Instance { file, d } => Slot { file, group: 0, index: d },
+                .Def { file, d } => Slot { file, group: 2, index: d },
+                .Object { file, o } => Slot { file, group: 1, index: o },
+                .Module { file } => Slot { file, group: 1, index: 0 },
+                .Nothing | .Parents { .. } => continue,
+            }
+            let name = p.files[i].names[p.files[i].assigns[n].name.to_u64()].clone()
+            let r = Ref { file, val: p.files[i].assigns[n].val }
+            let known = p.added.lookup(slot) ?? Map.new<str, Ref>()
+            // Keep the first assignment that leads somewhere.
+            let lost = p.files[i].python && known.lookup(name) is .Some(old) && p.eval(old.file, old.val, 0) == Target.Nothing
+            if !known.contains(name) || lost {
+                known.insert(name, r)
+                p.added.insert(slot, known)
+            }
+        }
+    }
+}
+
+pub fn Project.eval(p: Project, file: u32, val: u32, depth: u32) -> Target {
+    if val == 0 || depth > MAX_DEPTH { return .Nothing }
+    let f = p.files[file.to_u64()]
+    match f.vals[val.to_u64()] {
+        .Unknown => .Nothing,
+        .Bind { b } => p.eval(file, f.binds[b.to_u64()], depth + 1),
+        .Def { d } => .Def { file, d },
+        .Mod { m } => {
+            let t = p.targets[file.to_u64()][m.to_u64()]
+            if t == NONE { .Nothing } else { .Module { file: t } }
+        },
+        .Own => .Module { file },
+        .Member { base, name } => {
+            if f.python { return p.python_member(file, base, f.names[name.to_u64()], depth) }
+            p.member(p.eval(file, base, depth + 1), f.names[name.to_u64()], depth + 1)
+        },
+        .New { class } => match p.callee(p.eval(file, class, depth + 1), depth + 1) {
+            .Def { file, d } => .Instance { file, d },
+            _ => .Nothing,
+        },
+        .This { d } => .Instance { file, d },
+        .Super { d } => {
+            if f.python { return .Parents { file, d } }
+            match p.eval(file, f.supers[d.to_u64()], depth + 1) {
+                .Def { file, d } => .Instance { file, d },
+                _ => .Nothing,
+            }
+        },
+        .Obj { o } => .Object { file, o },
+        .Or { a, b } => {
+            let l = p.eval(file, a, depth + 1)
+            if l == Target.Nothing { p.eval(file, b, depth + if f.python { SECOND_TRY } else { 1 }) } else { l }
+        },
+        .Called { callee } => match p.callee(p.eval(file, callee, depth + 1), depth + 1) {
+            .Def { file, d } => {
+                let g = p.files[file.to_u64()]
+                if g.defs[d.to_u64()].kind == DefKind.Class { .Instance { file, d } }
+                else { p.gives[file.to_u64()][d.to_u64()] }
+            },
+            _ => .Nothing,
+        },
+    }
+}
+
+/// Python: `name` of what `base` refers to, where a package's files count as its names.
+fn Project.python_member(p: Project, file: u32, base: u32, name: str, depth: u32) -> Target {
+    let m = NONE
+    match p.files[file.to_u64()].vals[base.to_u64()] { .Mod { m: found } => { m = found }, _ => {} }
+    // `from . import part` inside the package itself means the file `part.py`.
+    let itself = m != NONE && p.targets[file.to_u64()][m.to_u64()] == file
+    if itself {
+        let t = p.submodule(file, m, name)
+        if t != Target.Nothing { return t }
+    }
+    let found = p.member(p.eval(file, base, depth + 1), name, depth + SECOND_TRY)
+    if found != Target.Nothing || itself { return found }
+    if m != NONE { return p.submodule(file, m, name) }
+    // `self` may be a class built on this one, when this one is only a part to mix in.
+    if p.is_self(file, base) {
+        if p.eval(file, base, depth + 1) is .Instance { file, d } { return p.from_children(file, d, name, depth + SECOND_TRY, 0) }
+    }
+    .Nothing
+}
+
+fn Project.is_self(p: Project, file: u32, val: u32) -> bool {
+    let f = p.files[file.to_u64()]
+    let at = val
+    if f.vals[at.to_u64()] is .Bind { b } { at = f.binds[b.to_u64()] }
+    f.vals[at.to_u64()] is .This { .. }
+}
+
+fn Project.from_children(p: Project, file: u32, d: u32, name: str, depth: u32, level: u32) -> Target {
+    if level > 4 || depth > MAX_DEPTH { return .Nothing }
+    for (f, c) in p.children.lookup((file, d)) ?? [] {
+        let t = p.member(.Instance { file: f, d: c }, name, depth + 1)
+        if t != Target.Nothing { return t }
+        let below = p.from_children(f, c, name, depth + 1, level + 1)
+        if below != Target.Nothing { return below }
+    }
+    .Nothing
+}
+
+fn Project.find_children(mut p: Project) {
+    for i in 0..p.files.len() {
+        if !p.files[i].python { continue }
+        for d in 0..p.files[i].defs.len() {
+            let all: Vec<u32> = [p.files[i].supers[d]]
+            if p.files[i].mixins.lookup(d.to_u32()) is .Some(more) { for m in more { all.push(m) } }
+            for v in all {
+                if p.eval(i.to_u32(), v, 0) is .Def { file, d: parent } {
+                    let known = p.children.lookup((file, parent)) ?? []
+                    known.push((i.to_u32(), d.to_u32()))
+                    p.children.insert((file, parent), known)
+                }
+            }
+        }
+    }
+}
+
+/// Python: the file `name` inside the package that import `m` names.
+fn Project.submodule(p: Project, file: u32, m: u32, name: str) -> Target {
+    let f = p.files[file.to_u64()]
+    let spec = f.imports[m.to_u64()].spec
+    let full = if spec.ends_with(".") { "${spec}${name}" } else { "${spec}.${name}" }
+    let t = resolve_python(p.by_path, p.packages, f.path, full)
+    if t == NONE { .Nothing } else { .Module { file: t } }
+}
+
+/// Python: `name` in the parents of a class, left to right.
+fn Project.inherited(p: Project, file: u32, d: u32, name: str, on_class: bool, depth: u32) -> Target {
+    if depth > MAX_DEPTH { return .Nothing }
+    let f = p.files[file.to_u64()]
+    let all: Vec<u32> = [f.supers[d.to_u64()]]
+    if f.mixins.lookup(d) is .Some(more) { for m in more { all.push(m) } }
+    for v in all {
+        if p.eval(file, v, depth + 1) is .Def { file, d } {
+            let t = p.member(if on_class { .Def { file, d } } else { .Instance { file, d } }, name, depth + 1)
+            if t != Target.Nothing { return t }
+        }
+    }
+    .Nothing
+}
+
+/// What calling `t` runs: a CommonJS module stands for its `module.exports`.
+fn Project.callee(p: Project, t: Target, depth: u32) -> Target {
+    if t is .Module { file } {
+        let whole = p.eval(file, p.files[file.to_u64()].whole, depth + 1)
+        if !(whole is .Module { .. }) { return whole }
+        return if depth > MAX_DEPTH { .Nothing } else { p.callee(whole, depth + 1) }
+    }
+    t
+}
+
+fn Project.added_member(p: Project, slot: Slot, name: str, depth: u32) -> Target {
+    if p.added.get_view(slot) is .Some(m) {
+        if m.lookup(name) is .Some(r) { return p.eval(r.file, r.val, depth + 1) }
+    }
+    .Nothing
+}
+
+fn Project.member(p: Project, t: Target, name: str, depth: u32) -> Target {
+    if depth > MAX_DEPTH { return .Nothing }
+    match t {
+        .Nothing => .Nothing,
+        .Instance { file, d } => {
+            let own = p.class_member(file, d, name, Slot { file, group: 0, index: d }, name, depth)
+            if own != Target.Nothing { return own }
+            if p.files[file.to_u64()].python {
+                let late = p.added_member(Slot { file, group: 2, index: d }, name, depth)
+                return if late != Target.Nothing { late } else { p.inherited(file, d, name, false, depth) }
+            }
+            if p.parent_class(file, d, depth) is .Def { file, d } {
+                p.member(.Instance { file, d }, name, depth + 1)
+            } else { .Nothing }
+        },
+        .Def { file, d } => {
+            let own = p.class_member(file, d, static_key(name), Slot { file, group: 2, index: d }, name, depth)
+            if own == Target.Nothing && p.files[file.to_u64()].python { return p.inherited(file, d, name, true, depth) }
+            if own != Target.Nothing { own } else { p.member(p.parent_class(file, d, depth), name, depth + 1) }
+        },
+        .Object { file, o } => p.object_member(file, o, name, depth),
+        .Parents { file, d } => p.inherited(file, d, name, false, depth),
+        .Module { file } => {
+            let f = p.files[file.to_u64()]
+            let own = p.object_member(file, 0, name, depth)
+            if own != Target.Nothing { return own }
+            let whole = p.callee(t, depth + 1)
+            if whole != Target.Nothing {
+                let m = p.member(whole, name, depth + 1)
+                if m != Target.Nothing { return m }
+                if name == "default" { return whole }
+            }
+            for s in f.stars {
+                let m = p.member(p.eval(file, s, depth + 1), name, depth + 1)
+                if m != Target.Nothing { return m }
+            }
+            if f.python && f.path.ends_with("__init__.py") {
+                // `package.part` is the file `part.py`, once anything has imported it.
+                let part = python_file(p.by_path, f.path[0..f.path.len() - 11].clone(), name)
+                if part != NONE { return .Module { file: part } }
+            }
+            .Nothing
+        },
+    }
+}
+
+fn Project.parent_class(p: Project, file: u32, d: u32, depth: u32) -> Target {
+    p.callee(p.eval(file, p.files[file.to_u64()].supers[d.to_u64()], depth + 1), depth + 1)
+}
+
+fn Project.class_member(p: Project, file: u32, d: u32, key: str, slot: Slot, name: str, depth: u32) -> Target {
+    if p.files[file.to_u64()].members[d.to_u64()].lookup(key) is .Some(v) { return p.eval(file, v, depth + 1) }
+    p.added_member(slot, name, depth)
+}
+
+fn Project.object_member(p: Project, file: u32, o: u32, name: str, depth: u32) -> Target {
+    let obj = p.files[file.to_u64()].objects[o.to_u64()]
+    if obj.props.lookup(name) is .Some(v) { return p.eval(file, v, depth + 1) }
+    let extra = p.added_member(Slot { file, group: 1, index: o }, name, depth)
+    if extra != Target.Nothing { return extra }
+    for s in obj.spreads {
+        let m = p.member(p.eval(file, s, depth + 1), name, depth + 1)
+        if m != Target.Nothing { return m }
+    }
+    .Nothing
+}
+
+/// Edges that start in file `i`, without duplicates, in source order.
+pub fn Project.edges(p: Project, i: u32) -> Vec<Edge> {
+    let f = p.files[i.to_u64()]
+    let out: Vec<Edge> = []
+    let seen = Set.new<(u8, u32, u32, u32)>()
+    for d in 1..f.defs.len() {
+        let def = f.defs[d]
+        let relation = if def.kind == DefKind.Method { Relation.Method } else { Relation.Contains }
+        out.push(Edge { relation, file: i, from: def.owner, to_file: i, to: d.to_u32(), line: def.line, external: "" })
+    }
+    if f.system is .Some(info) {
+        p.system_edges(i, info, mut out)
+        return move out
+    }
+    let external = Set.new<str>()
+    for m in 0..f.imports.len() {
+        if f.imports[m].quiet { continue }
+        let t = p.targets[i.to_u64()][m]
+        let spec = f.imports[m].spec
+        let fresh = if t == NONE { external.insert(spec.clone()) } else { seen.insert((0, 0, t, 0)) }
+        if fresh {
+            out.push(Edge {
+                relation: .ImportsFrom, file: i, from: 0, to_file: t, to: 0, line: f.imports[m].line,
+                external: if t == NONE { spec.clone() } else { "" },
+            })
+        }
+    }
+    for s in f.symbols {
+        if f.python && p.eval(i, s.val, 0) is .Module { file } {
+            // `from . import part` imports a file.
+            if file != i && seen.insert((0, 0, file, 0)) {
+                out.push(Edge { relation: .ImportsFrom, file: i, from: 0, to_file: file, to: 0, line: s.line, external: "" })
+            }
+        }
+        if p.callee(p.eval(i, s.val, 0), 0) is .Def { file, d } {
+            if file != i && seen.insert((1, 0, file, d)) {
+                out.push(Edge { relation: .Imports, file: i, from: 0, to_file: file, to: d, line: s.line, external: "" })
+            }
+        }
+    }
+    for d in 0..f.supers.len() {
+        if p.callee(p.eval(i, f.supers[d], 0), 0) is .Def { file, d: parent } {
+            out.push(Edge {
+                relation: .Inherits, file: i, from: d.to_u32(), to_file: file, to: parent,
+                line: f.defs[d].line, external: "",
+            })
+        }
+    }
+    for d in 0..f.defs.len() {
+        for m in f.mixins.lookup(d.to_u32()) ?? [] {
+            if p.eval(i, m, 0) is .Def { file, d: parent } {
+                out.push(Edge {
+                    relation: .Inherits, file: i, from: d.to_u32(), to_file: file, to: parent,
+                    line: f.defs[d].line, external: "",
+                })
+            }
+        }
+    }
+    let ctor_name = if f.python { "__init__" } else { "constructor" }
+    for c in f.calls {
+        // `super()` runs the parent's constructor.
+        let val = if f.vals[c.val.to_u64()] is .Super { d } { f.supers[d.to_u64()] } else { c.val }
+        let runs = p.callee(p.eval(i, val, 0), 0)
+        // Calling a Python object runs its `__call__`.
+        if f.python && runs is .Instance { .. } { runs = p.member(runs, "__call__", 0) }
+        if runs is .Def { file, d } {
+            let to = d
+            let class = p.files[file.to_u64()]
+            if class.defs[d.to_u64()].kind == DefKind.Class {
+                if class.members[d.to_u64()].lookup(ctor_name) is .Some(v) {
+                    let v = if class.vals[v.to_u64()] is .Bind { b } { class.binds[b.to_u64()] } else { v }
+                    if class.vals[v.to_u64()] is .Def { d: ctor } { to = ctor }
+                }
+            }
+            if seen.insert((2, c.from, file, to)) {
+                out.push(Edge { relation: .Calls, file: i, from: c.from, to_file: file, to, line: c.line, external: "" })
+            }
+        }
+    }
+    move out
+}

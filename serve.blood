@@ -1,0 +1,141 @@
+namespace bloodmap
+
+/// A tool an AI assistant can call. `input` is its one required input, if it has any.
+struct Tool { name: str, about: str, input: str, input_about: str }
+
+fn tool(name: str, about: str, input: str, input_about: str) -> Tool {
+    Tool { name: name.clone(), about: about.clone(), input: input.clone(), input_about: input_about.clone() }
+}
+
+fn tools() -> Vec<Tool> {
+    [
+        tool("ask", "Find the parts of this project that fit a question in plain words, with who calls them and what they call. Start here instead of searching files by hand.", "question", "The question, such as: how are failed tests reported?"),
+        tool("find", "Where something is defined, as file:line.", "name", NAME_HELP),
+        tool("callers", "Every place that calls a function, method or class.", "name", NAME_HELP),
+        tool("callees", "Everything a function, method or class calls.", "name", NAME_HELP),
+        tool("affected", "What could break if this changes: everything that calls, imports or extends it, step by step.", "name", NAME_HELP),
+        tool("explain", "Everything on the map about one thing: kind, group and all its links.", "name", NAME_HELP),
+        tool("path", "The shortest way one thing leads to another.", "from", NAME_HELP),
+        tool("outline", "The classes and functions in a file, or the headings of a document, with line numbers.", "file", "A path, such as src/runner.js"),
+        tool("importers", "The files that import a file or package.", "file", "A path or package name"),
+        tool("section", "The text under one heading of a document.", "name", "The heading"),
+        tool("hubs", "The most connected parts of the project.", "", ""),
+        tool("cycles", "Files that import each other in a loop.", "", ""),
+        tool("groups", "Parts that are closely linked and belong together.", "", ""),
+    ]
+}
+
+const NAME_HELP: str = "A name, such as fail, Runner.fail, runner.js or runner.js:fail"
+
+fn quoted(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    put(mut out, s)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn tool_list() -> str {
+    let rows: Vec<str> = []
+    for t in tools() {
+        let fields: Vec<str> = []
+        let required: Vec<str> = []
+        if !t.input.is_empty() {
+            fields.push("${quoted(t.input)}:{\"type\":\"string\",\"description\":${quoted(t.input_about)}}")
+            required.push(quoted(t.input))
+        }
+        if t.name == "path" {
+            fields.push("\"to\":{\"type\":\"string\",\"description\":${quoted(NAME_HELP)}}")
+            required.push("\"to\"")
+        }
+        if t.name == "ask" { fields.push("\"budget\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"About how many tokens the answer may take. Usually 2000.\"}") }
+        if t.name == "affected" { fields.push("\"depth\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"How many steps to follow. Usually 2.\"}") }
+        if t.name == "hubs" { fields.push("\"top\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"How many to list. Usually 10.\"}") }
+        rows.push("{\"name\":${quoted(t.name)},\"description\":${quoted(t.about)},\"inputSchema\":{\"type\":\"object\",\"properties\":{${std.text.join(fields, ",")}},\"required\":[${std.text.join(required, ",")}]},\"annotations\":{\"readOnlyHint\":true}}")
+    }
+    "{\"tools\":[${std.text.join(rows, ",")}]}"
+}
+
+fn tool_text(text: str, failed: bool) -> str {
+    "{\"content\":[{\"type\":\"text\",\"text\":${quoted(text)}}],\"isError\":${if failed { "true" } else { "false" }}}"
+}
+
+/// Runs one tool. A missing or wrong input is an answer the assistant can act on, not a crash.
+fn run_tool(root: str, params: std.json.Cursor) -> str needs { std.sys.Fs, std.sys.Stdio, Ts, std.tasks.Tasks } {
+    let name = try { params.field("name")?.as_str()? } catch { _ => return tool_text("No tool name was given.", true) }
+    let a = Asked { names: [], root: root.clone(), depth: 2, top: 10, budget: 2000 }
+    for t in tools() {
+        if t.name != name { continue }
+        let inputs: Vec<str> = []
+        if !t.input.is_empty() { inputs.push(t.input.clone()) }
+        if t.name == "path" { inputs.push("to") }
+        for key in inputs {
+            let v = try { params.field("arguments")?.field(key)?.as_str()? } catch { _ => return tool_text("${name} needs \"${key}\" as text.", true) }
+            if v.trim().is_empty() { return tool_text("${name} needs \"${key}\" as text.", true) }
+            a.names.push(v)
+        }
+        a.depth = number_or(params, "depth", a.depth)
+        a.top = number_or(params, "top", a.top)
+        a.budget = number_or(params, "budget", a.budget)
+        return try { tool_text(respond(t.name, a)?.text, false) } catch { _ => tool_text("The project folder could not be read: ${root}", true) }
+    }
+    tool_text("There is no tool called ${name}.", true)
+}
+
+fn number_or(params: std.json.Cursor, key: str, usual: u64) -> u64 {
+    let n = try { params.field("arguments")?.field(key)?.as_u64()? } catch { _ => return usual }
+    if n == 0 { usual } else { n }
+}
+
+/// The reply to one message, or nothing for a message that wants none.
+fn serve_message(root: str, line: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio, Ts, std.tasks.Tasks } {
+    let raw_line = std.bytes.of_str(line)
+    let c = std.json.Cursor.new(raw_line.view_of())
+    let method = try { c.field("method")?.as_str()? } catch {
+        _ => {
+            // Something without a method is broken, unless it is a reply to us.
+            let is_reply = try { let _ = c.field("id")?; true } catch { _ => false }
+            return if is_reply { .None } else { .Some("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"not a valid message\"}}") }
+        },
+    }
+    let id = try {
+        let raw = std.bytes.Bytes.new()
+        raw.push_bytes(c.field("id")?.raw()?)
+        std.bytes.Bytes.into_str_lossy(move raw)
+    } catch { _ => return .None }
+    let result = match method {
+        "initialize" => {
+            let version = try { c.field("params")?.field("protocolVersion")?.as_str()? } catch { _ => "" }
+            if !"2024-11-05 2025-03-26 2025-06-18 2025-11-25".contains(version) || version.len() != 10 { version = "2025-06-18" }
+            "{\"protocolVersion\":${quoted(version)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bloodmap\",\"version\":${quoted(VERSION)}},\"instructions\":\"bloodmap knows how this project fits together. Use ask first for questions about the code, then callers, affected or path. It reads the files fresh every time.\"}"
+        },
+        "ping" => "{}",
+        "tools/list" => tool_list(),
+        "tools/call" => {
+            let params = try { c.field("params")? } catch { _ => return .Some("{\"jsonrpc\":\"2.0\",\"id\":${id},\"error\":{\"code\":-32602,\"message\":\"params are missing\"}}") }
+            run_tool(root, params)
+        },
+        _ => return .Some("{\"jsonrpc\":\"2.0\",\"id\":${id},\"error\":{\"code\":-32601,\"message\":\"unknown method\"}}"),
+    }
+    .Some("{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":${result}}")
+}
+
+/// Answers an AI assistant over standard input and output (MCP), one message per line, until input ends.
+fn serve(root: str) needs { std.sys.Fs, std.sys.Stdio, Ts, std.tasks.Tasks } fails { std.sys.IoError } {
+    let lines = std.io.StdinLineReader.new(std.io.Options.bounded(4_000_000))
+    while true {
+        let next = try { lines.next_line()? } catch { _ => return }
+        let .Some(line) = next else { return }
+        if line.trim().is_empty() { continue }
+        if serve_message(root, line) is .Some(answer) { std.sys.Stdio.write_out("${answer}\n")? }
+    }
+}
+
+/// Adds bloodmap to a project's `.mcp.json`, the file AI assistants read. An existing file is left alone.
+fn setup(root: str, exe: str) -> Answer needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entry = "\"bloodmap\": { \"command\": ${quoted(exe)}, \"args\": [\"serve\", \".\"] }"
+    let file = "${root}/.mcp.json"
+    if std.sys.Fs.exists(file)? {
+        return answer("${file} already exists, so nothing was changed. Add this inside \"mcpServers\":\n\n  ${entry}\n")
+    }
+    std.sys.Fs.write(file, std.bytes.of_str("{\n  \"mcpServers\": {\n    ${entry}\n  }\n}\n"))?
+    answer("Wrote ${file}. Open the project in Claude Code, or another assistant that reads .mcp.json, and allow bloodmap when it asks.\n")
+}

@@ -1,0 +1,908 @@
+namespace bloodmap
+
+@derive(Copy, Eq)
+pub enum DefKind { File, Class, Function, Method, Section }
+
+/// A file, class, function or method. `defs[0]` is always the file itself.
+pub struct Def { kind: DefKind, name: str, line: u32, owner: u32 }
+
+/// What an expression refers to, before other files are known. Indices point into
+/// the same `FileFacts`.
+@derive(Copy)
+pub enum Val {
+    Unknown
+    Bind { b: u32 }
+    Def { d: u32 }
+    /// The module named by `imports[m]`.
+    Mod { m: u32 }
+    /// This file's own `exports`.
+    Own
+    Member { base: u32, name: u32 }
+    /// An instance of the class that `class` refers to.
+    New { class: u32 }
+    This { d: u32 }
+    /// The parent class of `defs[d]`.
+    Super { d: u32 }
+    Obj { o: u32 }
+    /// First operand that is known, as in `a || b`.
+    Or { a: u32, b: u32 }
+    /// What calling `callee` gives: a new instance, or what its return type names.
+    Called { callee: u32 }
+}
+
+/// `quiet` imports are only a step towards another one, so they get no line of their own.
+pub struct Import { spec: str, line: u32, quiet: bool }
+
+pub struct Call { from: u32, line: u32, val: u32 }
+
+pub struct Object { props: Map<str, u32>, spreads: Vec<u32> }
+
+/// `base.name = val`, applied once every file is known.
+pub struct Assign { base: u32, name: u32, val: u32 }
+
+pub struct FileFacts {
+    path: str
+    system: Option<SystemFile>
+    defs: Vec<Def>
+    vals: Vec<Val>
+    names: Vec<str>
+    binds: Vec<u32>
+    imports: Vec<Import>
+    symbols: Vec<Call>
+    calls: Vec<Call>
+    objects: Vec<Object>
+    members: Vec<Map<str, u32>>
+    supers: Vec<u32>
+    /// Python: further parent classes, after the first.
+    mixins: Map<u32, Vec<u32>>
+    /// What each definition returns, when its return type says so.
+    returns: Vec<u32>
+    assigns: Vec<Assign>
+    whole: u32
+    stars: Vec<u32>
+    errors: u32
+    python: bool
+    /// Documents: what the text points at.
+    mentions: Vec<Mention>
+}
+
+struct Scope { parent: u32, function: u32, names: Map<str, u32> }
+
+struct Extractor {
+    f: FileFacts
+    name_ids: Map<str, u32>
+    scopes: Vec<Scope>
+    scope_of: Vec<u32>
+    def_of: Vec<u32>
+    inside: Vec<u32>
+    this_of: Vec<u32>
+    memo: Vec<u32>
+    params: Vec<bool>
+    /// The object each `namespace` block fills.
+    spaces: Map<u32, u32>
+    /// Python: the class each class body's scope belongs to.
+    classes: Map<u32, u32>
+    /// Python: modules imported by a dotted name.
+    modules: Map<str, u32>
+    /// Python: functions that `yield`, so calling them does not give what they return.
+    generators: Set<u32>
+    has_star: bool
+}
+
+fn Extractor.val(mut x: Extractor, v: Val) -> u32 {
+    x.f.vals.push(v)
+    (x.f.vals.len() - 1).to_u32()
+}
+
+fn Extractor.name(mut x: Extractor, s: str) -> u32 {
+    if x.name_ids.lookup(s) is .Some(id) { return id }
+    let id = x.f.names.len().to_u32()
+    x.f.names.push(s.clone())
+    x.name_ids.insert(s.clone(), id)
+    id
+}
+
+fn Extractor.member(mut x: Extractor, base: u32, name: str) -> u32 {
+    if base == 0 { return 0 }
+    let id = x.name(name)
+    x.val(.Member { base, name: id })
+}
+
+fn Extractor.lookup(x: Extractor, scope: u32, name: str) -> u32 {
+    let s = scope
+    for _ in 0..x.scopes.len() {
+        if s == NONE { break }
+        if x.scopes[s.to_u64()].names.lookup(name) is .Some(b) { return b }
+        s = x.scopes[s.to_u64()].parent
+    }
+    NONE
+}
+
+fn Extractor.declare(mut x: Extractor, scope: u32, name: str, param: bool) -> u32 {
+    if x.scopes[scope.to_u64()].names.lookup(name) is .Some(b) { return b }
+    let b = x.f.binds.len().to_u32()
+    x.f.binds.push(0)
+    x.params.push(param)
+    x.scopes[scope.to_u64()].names.insert(name.clone(), b)
+    b
+}
+
+/// Declares every name a binding pattern introduces.
+fn Extractor.declare_pattern(mut x: Extractor, a: Ast, k: Js, i: u32, scope: u32, param: bool) {
+    if i == NONE { return }
+    let kd = a.kind(i)
+    if kd == k.identifier || kd == k.shorthand_pattern {
+        let _ = x.declare(scope, a.text(i), param)
+    } else if kd == k.pair_pattern {
+        x.declare_pattern(a, k, a.child(i, k.f_value), scope, param)
+    } else if kd == k.assignment_pattern || kd == k.object_assignment_pattern {
+        x.declare_pattern(a, k, a.child(i, k.f_left), scope, param)
+    } else if kd == k.required_parameter || kd == k.optional_parameter {
+        x.declare_pattern(a, k, a.child(i, k.f_pattern), scope, param)
+    } else if kd == k.object_pattern || kd == k.array_pattern || kd == k.rest_pattern {
+        let c = a.first(i)
+        for _ in 0..a.nodes.len() {
+            if c == NONE { break }
+            x.declare_pattern(a, k, c, scope, param)
+            c = a.next(c)
+        }
+    }
+}
+
+/// Gives each name in a pattern the part of `v` it takes.
+fn Extractor.bind_pattern(mut x: Extractor, a: Ast, k: Js, i: u32, scope: u32, v: u32) {
+    if i == NONE || v == 0 { return }
+    let kd = a.kind(i)
+    if kd == k.identifier {
+        let b = x.lookup(scope, a.text(i))
+        if b != NONE && !x.params[b.to_u64()] && x.f.binds[b.to_u64()] == 0 { x.f.binds[b.to_u64()] = v }
+    } else if kd == k.assignment_pattern {
+        x.bind_pattern(a, k, a.child(i, k.f_left), scope, v)
+    } else if kd == k.object_pattern {
+        let c = a.first(i)
+        for _ in 0..a.nodes.len() {
+            if c == NONE { break }
+            let ck = a.kind(c)
+            let short = if ck == k.shorthand_pattern { c }
+                else if ck == k.object_assignment_pattern { a.child(c, k.f_left) }
+                else { NONE }
+            if short != NONE && a.kind(short) == k.shorthand_pattern {
+                let name = a.text(short)
+                let m = x.member(v, name)
+                let b = x.lookup(scope, name)
+                if b != NONE && x.f.binds[b.to_u64()] == 0 { x.f.binds[b.to_u64()] = m }
+            } else if ck == k.pair_pattern {
+                let m = x.member(v, prop_name(a, k, a.child(c, k.f_key)))
+                x.bind_pattern(a, k, a.child(c, k.f_value), scope, m)
+            }
+            c = a.next(c)
+        }
+    }
+}
+
+/// Static members are stored under their own key, because a class may have a static and
+/// a normal method with the same name.
+pub fn static_key(name: str) -> str { "static ${name}" }
+
+fn is_static(a: Ast, k: Js, i: u32) -> bool {
+    let c = a.first(i)
+    for _ in 0..a.nodes.len() {
+        if c == NONE { break }
+        let n = a.nodes[c.to_u64()]
+        if n.field == k.f_name || n.field == k.f_property { return false }
+        if n.end - n.start == 6 && a.text(c) == "static" { return true }
+        c = a.next(c)
+    }
+    false
+}
+
+/// Property key as written: `a`, `'a'` and `["a"]` all give `a`; `[a]` stays `[a]`.
+fn prop_name(a: Ast, k: Js, i: u32) -> str {
+    if i == NONE { return "" }
+    if a.kind(i) == k.string { return a.string(i) }
+    if a.kind(i) == k.computed_property_name {
+        let s = a.child_of_kind(i, k.string)
+        if s != NONE { return a.string(s) }
+    }
+    a.text(i)
+}
+
+/// Name and naming node for the function or class at `i`; the node is `NONE` if anonymous.
+fn naming_node(a: Ast, k: Js, i: u32) -> u32 {
+    let own = a.child(i, k.f_name)
+    let n = a.nodes[i.to_u64()]
+    if n.parent == NONE { return own }
+    let p = a.kind(n.parent)
+    if n.field == k.f_value {
+        if p == k.variable_declarator { return a.child(n.parent, k.f_name) }
+        if p == k.pair { return a.child(n.parent, k.f_key) }
+        if p == k.field_definition { return a.child(n.parent, k.f_field_name) }
+        if p == k.export_statement && own == NONE { return i }
+    }
+    if n.field == k.f_right && p == k.assignment_expression { return a.child(n.parent, k.f_left) }
+    own
+}
+
+fn Extractor.push_def(mut x: Extractor, kind: DefKind, move name: str, line: u32, owner: u32) -> u32 {
+    x.f.defs.push(Def { kind, name: move name, line, owner })
+    x.f.members.push(Map.new<str, u32>())
+    x.f.supers.push(0)
+    x.f.returns.push(0)
+    (x.f.defs.len() - 1).to_u32()
+}
+
+fn Extractor.add_def(mut x: Extractor, a: Ast, k: Js, i: u32, owner: u32) -> u32 {
+    let at = naming_node(a, k, i)
+    if at == NONE { return NONE }
+    let kd = a.kind(at)
+    let holder = if kd == k.member_expression { a.text(a.child(at, k.f_object)) } else { "" }
+    let name = if at == i { "default" }
+        else if holder.ends_with(".prototype") {
+            // `Runner.prototype.fail = function` is `Runner.fail`.
+            "${holder[0..holder.len() - 10]}.${prop_name(a, k, a.child(at, k.f_property))}"
+        } else if kd == k.member_expression && a.kind(a.child(at, k.f_object)) != k.identifier {
+            prop_name(a, k, a.child(at, k.f_property))
+        } else { prop_name(a, k, at) }
+    let parent = a.nodes[i.to_u64()].parent
+    let in_class = parent != NONE
+        && (a.kind(parent) == k.class_body || a.kind(parent) == k.interface_body
+            || a.kind(parent) == k.field_definition)
+    let kind = if k.is_class(a.kind(i)) { DefKind.Class }
+        else if in_class { DefKind.Method }
+        else { DefKind.Function }
+    let d = x.push_def(kind, name, a.line(at), owner)
+    x.def_of[i.to_u64()] = d
+    d
+}
+
+/// Pass 1: scopes, declared names, definitions and what `this` means at each node.
+fn Extractor.declare_all(mut x: Extractor, a: Ast, k: Js) {
+    x.scopes.push(Scope { parent: NONE, function: 0, names: Map.new<str, u32>() })
+    for at in 0..a.nodes.len() {
+        let i = at.to_u32()
+        let n = a.nodes[at]
+        let kd = n.kind
+        let outer = if n.parent == NONE { 0 } else { x.scope_of[n.parent.to_u64()] }
+        let owner = if n.parent == NONE { 0 } else { x.inside[n.parent.to_u64()] }
+        let this = if n.parent == NONE { 0 } else { x.this_of[n.parent.to_u64()] }
+        let scope = outer
+        let def = owner
+        // In a class, a signature without a body only announces the real method.
+        let is_fn = k.is_function(kd) && !(kd == k.method_signature && a.kind(n.parent) != k.interface_body)
+        let is_class = k.is_class(kd)
+        if is_fn || is_class {
+            let d = x.add_def(a, k, i, owner)
+            if d != NONE { def = d }
+            if kd == k.function_declaration || kd == k.generator_function_declaration || kd == k.class_declaration
+                || kd == k.abstract_class_declaration || kd == k.interface_declaration {
+                let nm = a.child(i, k.f_name)
+                if nm != NONE && d != NONE {
+                    let b = x.declare(outer, if kd == k.interface_declaration { type_key(a.text(nm)) } else { a.text(nm) }, false)
+                    x.f.binds[b.to_u64()] = x.val(.Def { d })
+                }
+            }
+        }
+        let opens = is_fn || is_class || kd == k.statement_block || kd == k.for_statement
+            || kd == k.for_in_statement || kd == k.catch_clause || kd == k.switch_body || kd == k.class_static_block
+        if opens {
+            scope = x.scopes.len().to_u32()
+            let function = if is_fn { scope } else { x.scopes[outer.to_u64()].function }
+            x.scopes.push(Scope { parent: outer, function, names: Map.new<str, u32>() })
+        }
+        if is_fn {
+            if kd == k.function_expression || kd == k.generator_function {
+                let nm = a.child(i, k.f_name)
+                let d = x.def_of[at]
+                if nm != NONE && d != NONE {
+                    let b = x.declare(scope, a.text(nm), false)
+                    x.f.binds[b.to_u64()] = x.val(.Def { d })
+                }
+            }
+            x.declare_pattern(a, k, a.child(i, k.f_parameter), scope, true)
+            let ps = a.child(i, k.f_parameters)
+            if ps != NONE {
+                let c = a.first(ps)
+                for _ in 0..a.nodes.len() {
+                    if c == NONE { break }
+                    x.declare_pattern(a, k, c, scope, true)
+                    c = a.next(c)
+                }
+            }
+            if kd != k.arrow_function {
+                let d = x.def_of[at]
+                this = 0
+                if d != NONE {
+                    let own = x.f.defs[d.to_u64()].owner
+                    if x.f.defs[d.to_u64()].kind == DefKind.Method {
+                        this = if is_static(a, k, i) { x.val(.Def { d: own }) } else { x.val(.This { d: own }) }
+                    }
+                    else { this = x.function_this(a, k, i, d) }
+                }
+            }
+        }
+        if is_class {
+            let d = x.def_of[at]
+            this = if d == NONE { 0 } else { x.val(.This { d }) }
+            if kd == k.class_expression && d != NONE {
+                let nm = a.child(i, k.f_name)
+                if nm != NONE {
+                    let b = x.declare(scope, a.text(nm), false)
+                    x.f.binds[b.to_u64()] = x.val(.Def { d })
+                }
+            }
+        }
+        if kd == k.variable_declarator {
+            let is_var = a.kind(n.parent) == k.variable_declaration
+            let target = if is_var { x.scopes[outer.to_u64()].function } else { outer }
+            x.declare_pattern(a, k, a.child(i, k.f_name), target, false)
+        }
+        if kd == k.for_in_statement && a.child(i, k.f_kind) != NONE {
+            x.declare_pattern(a, k, a.child(i, k.f_left), scope, true)
+        }
+        if kd == k.catch_clause { x.declare_pattern(a, k, a.child(i, k.f_parameter), scope, true) }
+        if kd == k.import_clause { x.declare_imports(a, k, i) }
+        if kd == k.import_require_clause {
+            let nm = a.child_of_kind(i, k.identifier)
+            if nm != NONE { let _ = x.declare(0, a.text(nm), false) }
+        }
+        if kd == k.internal_module && a.child(i, k.f_name) != NONE {
+            // Two blocks with one name are the same namespace.
+            let b = x.declare(outer, a.text(a.child(i, k.f_name)), false)
+            let known = x.f.vals[x.f.binds[b.to_u64()].to_u64()]
+            let o = if known is .Obj { o } { o } else { x.f.objects.len().to_u32() }
+            if o.to_u64() == x.f.objects.len() {
+                x.f.objects.push(Object { props: Map.new<str, u32>(), spreads: [] })
+                x.f.binds[b.to_u64()] = x.val(.Obj { o })
+            }
+            x.spaces.insert(i, o)
+        }
+        if kd == k.type_alias_declaration { let _ = x.declare(outer, type_key(a.text(a.child(i, k.f_name))), false) }
+        x.scope_of[at] = scope
+        x.inside[at] = def
+        x.this_of[at] = this
+    }
+}
+
+/// `this` inside a plain function: an instance when it is used like a class.
+fn Extractor.function_this(mut x: Extractor, a: Ast, k: Js, i: u32, d: u32) -> u32 {
+    let parent = a.nodes[i.to_u64()].parent
+    if parent == NONE { return 0 }
+    if a.kind(parent) == k.object { return x.val(.Unknown) }
+    let name = x.f.defs[d.to_u64()].name
+    if name.is_empty() { return 0 }
+    let c = name.byte(0)
+    if c >= 65 && c <= 90 && !name.contains(".") { x.val(.This { d }) } else { 0 }
+}
+
+fn Extractor.declare_imports(mut x: Extractor, a: Ast, k: Js, clause: u32) {
+    let end = a.last[clause.to_u64()]
+    for c in clause + 1..=end {
+        let kd = a.kind(c)
+        if kd == k.import_specifier {
+            let alias = a.child(c, k.f_alias)
+            let at = if alias != NONE { alias } else { a.child(c, k.f_name) }
+            let _ = x.declare(0, a.text(at), false)
+            if k.typed { let _ = x.declare(0, type_key(a.text(at)), false) }
+        } else if kd == k.identifier && a.kind(a.nodes[c.to_u64()].parent) != k.import_specifier {
+            let _ = x.declare(0, a.text(c), false)
+            if k.typed { let _ = x.declare(0, type_key(a.text(c)), false) }
+        }
+    }
+}
+
+fn Extractor.import(mut x: Extractor, move spec: str, line: u32, quiet: bool) -> u32 {
+    x.f.imports.push(Import { spec: move spec, line, quiet })
+    let m = (x.f.imports.len() - 1).to_u32()
+    x.val(.Mod { m })
+}
+
+fn is_module_exports(a: Ast, k: Js, i: u32) -> bool {
+    a.kind(i) == k.member_expression && a.text(i) == "module.exports"
+}
+
+/// The value an expression refers to; `0` when it isn't known statically.
+fn Extractor.value(mut x: Extractor, a: Ast, k: Js, i: u32) -> u32 {
+    if i == NONE { return 0 }
+    let known = x.memo[i.to_u64()]
+    if known != NONE { return known }
+    x.memo[i.to_u64()] = 0
+    let v = x.compute(a, k, i)
+    x.memo[i.to_u64()] = v
+    v
+}
+
+fn Extractor.compute(mut x: Extractor, a: Ast, k: Js, i: u32) -> u32 {
+    let kd = a.kind(i)
+    let scope = x.scope_of[i.to_u64()]
+    if kd == k.identifier || kd == k.shorthand_property_identifier {
+        let name = a.text(i)
+        let b = x.lookup(scope, name)
+        if b != NONE { return x.val(.Bind { b }) }
+        return if name == "exports" { x.val(.Own) } else { 0 }
+    }
+    if kd == k.this { return x.this_of[i.to_u64()] }
+    if kd == k.super_ {
+        let t = x.this_of[i.to_u64()]
+        return match x.f.vals[t.to_u64()] {
+            .This { d } => x.val(.Super { d }),
+            .Def { d } => x.f.supers[d.to_u64()],
+            _ => 0,
+        }
+    }
+    if k.is_function(kd) || k.is_class(kd) {
+        let d = x.def_of[i.to_u64()]
+        return if d == NONE { 0 } else { x.val(.Def { d }) }
+    }
+    if kd == k.member_expression {
+        if is_module_exports(a, k, i) { return x.val(.Own) }
+        let base = x.value(a, k, a.child(i, k.f_object))
+        let name = a.text(a.child(i, k.f_property))
+        if base != 0 && name == "prototype" { return x.val(.New { class: base }) }
+        return x.member(base, name)
+    }
+    if kd == k.subscript_expression {
+        let base = x.value(a, k, a.child(i, k.f_object))
+        let idx = a.child(i, k.f_index)
+        let ik = a.kind(idx)
+        if ik == k.string { return x.member(base, a.string(idx)) }
+        if ik == k.identifier || ik == k.member_expression { return x.member(base, "[${a.text(idx)}]") }
+        return 0
+    }
+    if kd == k.call_expression {
+        let callee = a.child(i, k.f_function)
+        let args = a.child(i, k.f_arguments)
+        let is_require = a.kind(callee) == k.identifier && a.text(callee) == "require"
+            && x.lookup(scope, "require") == NONE
+        let is_import = a.kind(callee) == k.import_
+        if args != NONE && (is_require || is_import) {
+            let s = a.child_of_kind(args, k.string)
+            if s != NONE { return x.import(a.string(s), a.line(i), is_import) }
+        }
+        let c = x.value(a, k, callee)
+        return if c == 0 { 0 } else { x.val(.Called { callee: c }) }
+    }
+    if kd == k.new_expression {
+        let c = x.value(a, k, a.child(i, k.f_constructor))
+        return if c == 0 { 0 } else { x.val(.New { class: c }) }
+    }
+    if kd == k.assignment_expression { return x.value(a, k, a.child(i, k.f_right)) }
+    if kd == k.parenthesized_expression || kd == k.await_expression {
+        let c = a.first(i)
+        return if c == NONE { 0 } else { x.value(a, k, a.next(c)) }
+    }
+    if kd == k.binary_expression {
+        let l = x.value(a, k, a.child(i, k.f_left))
+        let r = x.value(a, k, a.child(i, k.f_right))
+        return if l == 0 { r } else if r == 0 { l } else { x.val(.Or { a: l, b: r }) }
+    }
+    if kd == k.ternary_expression {
+        let l = x.value(a, k, a.child(i, k.f_consequence))
+        let r = x.value(a, k, a.child(i, k.f_alternative))
+        return if l == 0 { r } else if r == 0 { l } else { x.val(.Or { a: l, b: r }) }
+    }
+    if kd == k.object { return x.object(a, k, i) }
+    if kd == k.internal_module { return if x.spaces.lookup(i) is .Some(o) { x.val(.Obj { o }) } else { 0 } }
+    if kd == k.satisfies_expression || kd == k.non_null_expression { return x.value(a, k, a.first(i)) }
+    if kd == k.as_expression {
+        let t = x.type_of(a, k, a.last_child(i))
+        let v = x.value(a, k, a.first(i))
+        return x.either(t, v)
+    }
+    0
+}
+
+/// `a`, or `b` when `a` leads nowhere.
+fn Extractor.either(mut x: Extractor, a: u32, b: u32) -> u32 {
+    if a == 0 { b } else if b == 0 { a } else { x.val(.Or { a, b }) }
+}
+
+/// Interfaces and type aliases have their own names: `const Shop` and `interface Shop` can both exist.
+fn type_key(name: str) -> str { "type ${name}" }
+
+/// The class or interface a type names; `0` for `string`, lists and other built-in types.
+fn Extractor.type_class(mut x: Extractor, a: Ast, k: Js, i: u32) -> u32 {
+    if i == NONE { return 0 }
+    let kd = a.kind(i)
+    if kd == k.type_annotation || kd == k.parenthesized_type {
+        let c = a.first(i)
+        return if c == NONE { 0 } else { x.type_class(a, k, a.next(c)) }
+    }
+    if kd == k.type_identifier {
+        let scope = x.scope_of[i.to_u64()]
+        let name = a.text(i)
+        let b = x.lookup(scope, type_key(name))
+        if b == NONE { b = x.lookup(scope, name) }
+        return if b == NONE { 0 } else { x.val(.Bind { b }) }
+    }
+    if kd == k.nested_type_identifier {
+        let base = x.value(a, k, a.child(i, k.f_module))
+        let name = a.text(a.child(i, k.f_name))
+        let t = x.member(base, type_key(name))
+        let v = x.member(base, name)
+        return x.either(t, v)
+    }
+    if kd == k.generic_type {
+        let own = x.type_class(a, k, a.child(i, k.f_name))
+        if own != 0 { return own }
+        // `await` is looked through too, so a promise stands for what it holds.
+        let name = a.text(a.child(i, k.f_name))
+        if name == "Promise" || name == "Readonly" || name == "Partial" || name == "Required" || name == "NonNullable" {
+            let c = a.first(a.child(i, k.f_type_arguments))
+            return if c == NONE { 0 } else { x.type_class(a, k, a.next(c)) }
+        }
+        return 0
+    }
+    if kd == k.union_type {
+        let found = 0u32
+        let c = a.first(i)
+        for _ in 0..a.nodes.len() {
+            if c == NONE { break }
+            let t = x.type_class(a, k, c)
+            found = x.either(found, t)
+            c = a.next(c)
+        }
+        return found
+    }
+    0
+}
+
+/// Something of the type written at `i`.
+fn Extractor.type_of(mut x: Extractor, a: Ast, k: Js, i: u32) -> u32 {
+    if i == NONE { return 0 }
+    if a.kind(i) == k.type_annotation && a.kind(a.last_child(i)) == k.this_type { return x.this_of[i.to_u64()] }
+    let c = x.type_class(a, k, i)
+    if c == 0 { 0 } else { x.val(.New { class: c }) }
+}
+
+/// A parameter with a type, which may also declare a field: `constructor(private http: Http)`.
+fn Extractor.typed_parameter(mut x: Extractor, a: Ast, k: Js, i: u32) {
+    let at = a.child(i, k.f_pattern)
+    let t = x.type_of(a, k, a.child(i, k.f_type))
+    if at == NONE || t == 0 || a.kind(at) != k.identifier { return }
+    let name = a.text(at)
+    let b = x.lookup(x.scope_of[i.to_u64()], name)
+    if b != NONE && x.f.binds[b.to_u64()] == 0 { x.f.binds[b.to_u64()] = t }
+    let is_field = a.child_of_kind(i, k.accessibility_modifier) != NONE || a.text(a.first(i)) == "readonly"
+    let method = x.inside[i.to_u64()]
+    if is_field && x.f.defs[method.to_u64()].kind == DefKind.Method {
+        x.f.members[x.f.defs[method.to_u64()].owner.to_u64()].insert(name, t)
+    }
+}
+
+fn Extractor.object(mut x: Extractor, a: Ast, k: Js, i: u32) -> u32 {
+    let o = x.f.objects.len().to_u32()
+    x.f.objects.push(Object { props: Map.new<str, u32>(), spreads: [] })
+    let me = x.val(.Obj { o })
+    x.memo[i.to_u64()] = me
+    let c = a.first(i)
+    for _ in 0..a.nodes.len() {
+        if c == NONE { break }
+        let ck = a.kind(c)
+        if ck == k.pair {
+            let v = x.value(a, k, a.child(c, k.f_value))
+            if v != 0 { x.f.objects[o.to_u64()].props.insert(prop_name(a, k, a.child(c, k.f_key)), v) }
+        } else if ck == k.shorthand_property_identifier {
+            let v = x.value(a, k, c)
+            if v != 0 { x.f.objects[o.to_u64()].props.insert(a.text(c), v) }
+        } else if ck == k.method_definition {
+            let v = x.value(a, k, c)
+            if v != 0 { x.f.objects[o.to_u64()].props.insert(prop_name(a, k, a.child(c, k.f_name)), v) }
+            // `this` in an object method is the object itself.
+            let d = x.def_of[c.to_u64()]
+            if d != NONE {
+                for n in c..=a.last[c.to_u64()] {
+                    let t = x.this_of[n.to_u64()]
+                    if t != 0 && x.inside[n.to_u64()] == d && x.f.vals[t.to_u64()] is .Unknown {
+                        x.f.vals[t.to_u64()] = .Obj { o }
+                    }
+                }
+            }
+        } else if ck == k.spread_element {
+            let s = a.first(c)
+            let v = if s == NONE { 0 } else { x.value(a, k, a.next(s)) }
+            if v != 0 { x.f.objects[o.to_u64()].spreads.push(v) }
+        }
+        c = a.next(c)
+    }
+    me
+}
+
+fn Extractor.assign(mut x: Extractor, a: Ast, k: Js, i: u32) {
+    let left = a.child(i, k.f_left)
+    let right = a.child(i, k.f_right)
+    let lk = a.kind(left)
+    let v = x.value(a, k, right)
+    if v == 0 { return }
+    if lk == k.identifier || lk == k.object_pattern {
+        x.bind_pattern(a, k, left, x.scope_of[i.to_u64()], v)
+    } else if is_module_exports(a, k, left) {
+        if x.f.whole == 0 { x.f.whole = v }
+    } else if lk == k.member_expression || lk == k.subscript_expression {
+        let target = x.value(a, k, left)
+        if x.f.vals[target.to_u64()] is .Member { base, name } {
+            x.f.assigns.push(Assign { base, name, val: v })
+        }
+    }
+}
+
+fn Extractor.export(mut x: Extractor, a: Ast, k: Js, i: u32) {
+    // Inside a `namespace`, exports belong to it and not to the file.
+    let home = 0u32
+    let scope = x.scope_of[i.to_u64()]
+    if k.typed && scope != 0 {
+        let p = a.nodes[i.to_u64()].parent
+        for _ in 0..a.nodes.len() {
+            if p == NONE { break }
+            if x.spaces.lookup(p) is .Some(o) { home = o; break }
+            p = a.nodes[p.to_u64()].parent
+        }
+    }
+    let source = a.child(i, k.f_source)
+    let from = if source == NONE { 0 } else { x.import(a.string(source), a.line(i), false) }
+    let decl = a.child(i, k.f_declaration)
+    let c = a.first(i)
+    let is_default = false
+    let star = false
+    for _ in 0..a.nodes.len() {
+        if c == NONE { break }
+        let n = a.nodes[c.to_u64()]
+        if n.end - n.start == 7 && n.field == 0 && a.text(c) == "default" { is_default = true }
+        if n.end - n.start == 1 && a.text(c) == "*" { star = true }
+        if n.kind == k.namespace_export && from != 0 {
+            let s = a.last[c.to_u64()]
+            x.f.objects[home.to_u64()].props.insert(a.text(s), from)
+        }
+        if n.kind == k.export_clause {
+            let s = a.first(c)
+            for _ in 0..a.nodes.len() {
+                if s == NONE { break }
+                if a.kind(s) == k.export_specifier {
+                    let name = a.child(s, k.f_name)
+                    let alias = a.child(s, k.f_alias)
+                    let v = if from != 0 { x.member(from, a.text(name)) } else { x.value(a, k, name) }
+                    let shown = a.text(if alias == NONE { name } else { alias })
+                    if v != 0 { x.f.objects[home.to_u64()].props.insert(shown.clone(), v) }
+                    if k.typed {
+                        let key = type_key(a.text(name))
+                        let b = if from == 0 { x.lookup(scope, key) } else { NONE }
+                        let t = if from != 0 { x.member(from, key) } else if b != NONE { x.val(.Bind { b }) } else { 0 }
+                        if t != 0 { x.f.objects[home.to_u64()].props.insert(type_key(shown), t) }
+                    }
+                }
+                s = a.next(s)
+            }
+        }
+        c = a.next(c)
+    }
+    if star && from != 0 { x.f.stars.push(from) }
+    if k.typed && source == NONE && decl == NONE {
+        // `export = value`
+        let e = a.first(i)
+        if e != NONE { e = a.next(e) }
+        if e != NONE && a.text(e) == "=" && a.next(e) != NONE {
+            let v = x.value(a, k, a.next(e))
+            if x.f.whole == 0 { x.f.whole = v }
+        }
+    }
+    let value = a.child(i, k.f_value)
+    if value != NONE {
+        let v = x.value(a, k, value)
+        if v != 0 { x.f.objects[home.to_u64()].props.insert("default", v) }
+    }
+    if decl == NONE { return }
+    if is_default {
+        let v = x.value(a, k, decl)
+        if v != 0 { x.f.objects[home.to_u64()].props.insert("default", v) }
+        return
+    }
+    let nm = a.child(decl, k.f_name)
+    if nm != NONE {
+        let v = x.value(a, k, decl)
+        let is_type = a.kind(decl) == k.interface_declaration || a.kind(decl) == k.type_alias_declaration
+        if is_type {
+            let b = x.lookup(scope, type_key(a.text(nm)))
+            v = if b == NONE { 0 } else { x.val(.Bind { b }) }
+        }
+        if v != 0 { x.f.objects[home.to_u64()].props.insert(if is_type { type_key(a.text(nm)) } else { a.text(nm) }, v) }
+        return
+    }
+    let d = a.first(decl)
+    for _ in 0..a.nodes.len() {
+        if d == NONE { break }
+        let nn = if a.kind(d) == k.variable_declarator { a.child(d, k.f_name) } else { NONE }
+        if nn != NONE && a.kind(nn) == k.identifier {
+            let b = x.lookup(scope, a.text(nn))
+            if b != NONE {
+                let v = x.val(.Bind { b })
+                x.f.objects[home.to_u64()].props.insert(a.text(nn), v)
+            }
+        }
+        d = a.next(d)
+    }
+}
+
+fn Extractor.import_statement(mut x: Extractor, a: Ast, k: Js, i: u32) {
+    let whole = a.child_of_kind(i, k.import_require_clause)
+    if whole != NONE {
+        let m = x.import(a.string(a.child(whole, k.f_source)), a.line(i), false)
+        let b = x.lookup(0, a.text(a.child_of_kind(whole, k.identifier)))
+        if b != NONE { x.f.binds[b.to_u64()] = m }
+        return
+    }
+    let source = a.child(i, k.f_source)
+    if source == NONE { return }
+    let m = x.import(a.string(source), a.line(i), false)
+    let clause = a.child_of_kind(i, k.import_clause)
+    if clause == NONE { return }
+    for c in clause + 1..=a.last[clause.to_u64()] {
+        let kd = a.kind(c)
+        let pk = a.kind(a.nodes[c.to_u64()].parent)
+        let local = NONE
+        let v = 0u32
+        let t = 0u32
+        if kd == k.import_specifier {
+            let alias = a.child(c, k.f_alias)
+            let name = a.child(c, k.f_name)
+            local = if alias != NONE { alias } else { name }
+            v = x.member(m, prop_name(a, k, name))
+            if k.typed { t = x.member(m, type_key(prop_name(a, k, name))) }
+        } else if kd == k.identifier && pk == k.namespace_import {
+            local = c
+            v = m
+        } else if kd == k.identifier && pk == k.import_clause {
+            local = c
+            v = x.member(m, "default")
+        }
+        if local != NONE {
+            let b = x.lookup(0, a.text(local))
+            if b != NONE { x.f.binds[b.to_u64()] = v }
+            if k.typed && v != m {
+                t = x.either(t, v)
+                let tb = x.lookup(0, type_key(a.text(local)))
+                if tb != NONE { x.f.binds[tb.to_u64()] = t }
+                v = x.either(v, t)
+            }
+            if v != m { x.f.symbols.push(Call { from: 0, line: a.line(c), val: v }) }
+        }
+    }
+}
+
+/// Pass 2: values, imports, exports and calls.
+fn Extractor.collect(mut x: Extractor, a: Ast, k: Js) {
+    for at in 0..a.nodes.len() {
+        let i = at.to_u32()
+        let n = a.nodes[at]
+        let kd = n.kind
+        if kd == k.variable_declarator {
+            let v = x.value(a, k, a.child(i, k.f_value))
+            if k.typed {
+                let t = x.type_of(a, k, a.child(i, k.f_type))
+                v = x.either(v, t)
+            }
+            let left = a.child(i, k.f_name)
+            x.bind_pattern(a, k, left, x.scope_of[at], v)
+            if v != 0 && a.kind(left) == k.object_pattern { x.import_symbols(a, k, left, v) }
+        } else if kd == k.assignment_expression {
+            x.assign(a, k, i)
+        } else if kd == k.import_statement {
+            x.import_statement(a, k, i)
+        } else if kd == k.export_statement {
+            x.export(a, k, i)
+        } else if kd == k.type_alias_declaration {
+            let t = x.type_class(a, k, a.child(i, k.f_value))
+            let b = x.lookup(x.scope_of[at], type_key(a.text(a.child(i, k.f_name))))
+            if b != NONE && x.f.binds[b.to_u64()] == 0 { x.f.binds[b.to_u64()] = t }
+        } else if kd == k.return_statement {
+            let c = a.first(i)
+            if c != NONE && a.next(c) != NONE { x.returned(a, k, i, a.next(c)) }
+        } else if kd == k.arrow_function {
+            let body = a.child(i, k.f_body)
+            if body != NONE && a.kind(body) != k.statement_block { x.returned(a, k, body, body) }
+        } else if kd == k.required_parameter || kd == k.optional_parameter {
+            x.typed_parameter(a, k, i)
+        } else if kd == k.extends_clause {
+            let d = x.def_of[a.nodes[n.parent.to_u64()].parent.to_u64()]
+            if d != NONE { x.f.supers[d.to_u64()] = x.value(a, k, a.child(i, k.f_value)) }
+        } else if kd == k.extends_type_clause {
+            let d = x.def_of[n.parent.to_u64()]
+            if d != NONE { x.f.supers[d.to_u64()] = x.type_class(a, k, a.child(i, k.f_type)) }
+        } else if kd == k.class_heritage && !k.typed {
+            let d = x.def_of[n.parent.to_u64()]
+            let c = a.first(i)
+            if d != NONE && c != NONE { x.f.supers[d.to_u64()] = x.value(a, k, a.next(c)) }
+        } else if kd == k.method_definition || kd == k.field_definition
+            || kd == k.abstract_method_signature || kd == k.method_signature || kd == k.property_signature {
+            let body = n.parent
+            if a.kind(body) == k.class_body || a.kind(body) == k.interface_body {
+                let class = x.def_of[a.nodes[body.to_u64()].parent.to_u64()]
+                let is_method = kd != k.field_definition && kd != k.property_signature
+                let v = if is_method { x.value(a, k, i) } else { x.value(a, k, a.child(i, k.f_value)) }
+                let at_name = a.child(i, if is_method { k.f_name } else { k.f_field_name })
+                if k.typed && !is_method {
+                    let t = x.type_of(a, k, a.child(i, k.f_type))
+                    v = x.either(v, t)
+                }
+                if class != NONE && v != 0 {
+                    let name = prop_name(a, k, at_name)
+                    x.f.members[class.to_u64()].insert(if is_static(a, k, i) { static_key(name) } else { name }, v)
+                }
+            }
+        } else if kd == k.call_expression || kd == k.new_expression {
+            let is_new = kd == k.new_expression
+            // Records `require` and `import()` even when the result is unused.
+            let _ = x.value(a, k, i)
+            let callee = a.child(i, if is_new { k.f_constructor } else { k.f_function })
+            let v = x.value(a, k, callee)
+            if v != 0 { x.f.calls.push(Call { from: x.inside[at], line: a.line(i), val: v }) }
+        }
+        if k.typed && k.is_function(kd) && x.def_of[at] != NONE {
+            let d = x.def_of[at].to_u64()
+            let t = x.type_of(a, k, a.child(i, k.f_return_type))
+            x.f.returns[d] = x.either(t, x.f.returns[d])
+        }
+    }
+}
+
+/// Notes that the function around `at` gives back the value at `i`.
+fn Extractor.returned(mut x: Extractor, a: Ast, k: Js, at: u32, i: u32) {
+    let p = a.nodes[at.to_u64()].parent
+    for _ in 0..a.nodes.len() {
+        if p == NONE { return }
+        if k.is_function(a.kind(p)) { break }
+        p = a.nodes[p.to_u64()].parent
+    }
+    let d = x.def_of[p.to_u64()]
+    if d == NONE || a.kind(p) == k.generator_function || a.kind(p) == k.generator_function_declaration { return }
+    let v = x.value(a, k, i)
+    x.f.returns[d.to_u64()] = x.either(x.f.returns[d.to_u64()], v)
+}
+
+/// `const { a } = require('./m')` imports the symbol `a`.
+fn Extractor.import_symbols(mut x: Extractor, a: Ast, k: Js, pattern: u32, v: u32) {
+    if !(x.f.vals[v.to_u64()] is .Mod { .. }) { return }
+    let c = a.first(pattern)
+    for _ in 0..a.nodes.len() {
+        if c == NONE { break }
+        let ck = a.kind(c)
+        let key = if ck == k.shorthand_pattern { c } else if ck == k.pair_pattern { a.child(c, k.f_key) } else { NONE }
+        if key != NONE {
+            let m = x.member(v, prop_name(a, k, key))
+            x.f.symbols.push(Call { from: 0, line: a.line(c), val: m })
+        }
+        c = a.next(c)
+    }
+}
+
+fn empty_facts(path: str, errors: u32) -> FileFacts {
+    FileFacts {
+        path: path.clone(), system: .None,
+        defs: [Def { kind: .File, name: file_name(path), line: 1, owner: NONE }],
+        vals: [.Unknown], names: [], binds: [], imports: [], symbols: [], calls: [],
+        objects: [Object { props: Map.new<str, u32>(), spreads: [] }],
+        members: [Map.new<str, u32>()], supers: [0], mixins: Map.new<u32, Vec<u32>>(), returns: [0], assigns: [], whole: 0, stars: [], errors, python: false, mentions: [],
+    }
+}
+
+fn Extractor.new(path: str, a: Ast) -> Extractor {
+    let n = a.nodes.len()
+    Extractor {
+        f: empty_facts(path, a.errors),
+        name_ids: Map.new<str, u32>(), scopes: [], scope_of: Vec.filled<u32>(n, 0),
+        def_of: Vec.filled<u32>(n, NONE), inside: Vec.filled<u32>(n, 0), this_of: Vec.filled<u32>(n, 0),
+        memo: Vec.filled<u32>(n, NONE), params: [], spaces: Map.new<u32, u32>(),
+        classes: Map.new<u32, u32>(), modules: Map.new<str, u32>(), generators: Set.new<u32>(), has_star: false,
+    }
+}
+
+pub fn extract(path: str, a: Ast, k: Js) -> FileFacts {
+    let x = Extractor.new(path, a)
+    x.declare_all(a, k)
+    x.collect(a, k)
+    move x.f
+}
+
+pub fn file_name(path: str) -> str {
+    let at = 0u64
+    for i in 0..path.len() { if path.byte(i) == 47 { at = i + 1 } }
+    path[at..path.len()].clone()
+}

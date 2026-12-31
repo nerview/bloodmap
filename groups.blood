@@ -1,0 +1,197 @@
+namespace bloodmap
+
+/// Parts of the map that belong together. `of[n]` is a node's group, or `NONE` for packages.
+pub struct Groups { of: Vec<u32>, names: Vec<str>, sizes: Vec<u32> }
+
+@derive(Copy)
+struct Near { to: u32, w: f64 }
+
+/// Splits the map into groups with many links inside and few between (the Louvain method).
+/// The same map always gives the same groups. The largest group comes first.
+pub fn Net.groups(net: Net) -> Groups {
+    let count = net.nodes.len()
+    let near: Vec<Vec<Near>> = []
+    for _ in net.nodes { near.push([]) }
+    for l in net.links {
+        if l.from == l.to || net.nodes[l.to.to_u64()].external { continue }
+        near[l.from.to_u64()].push(Near { to: l.to, w: 1.0 })
+        near[l.to.to_u64()].push(Near { to: l.from, w: 1.0 })
+    }
+    let own = Vec.filled<f64>(count, 0.0)
+    let of: Vec<u32> = []
+    for i in 0..count { of.push(i.to_u32()) }
+    loop {
+        let level = one_level(near, own)
+        let size = renumber(mut level)
+        if size == near.len() { break }
+        for i in 0..count { of[i] = level[of[i].to_u64()] }
+        let members: Vec<Vec<u32>> = []
+        for _ in 0..size { members.push([]) }
+        for i in 0..level.len() { members[level[i].to_u64()].push(i.to_u32()) }
+        let next: Vec<Vec<Near>> = []
+        let next_own: Vec<f64> = []
+        let weight = Vec.filled<f64>(size, 0.0)
+        for g in 0..size {
+            let touched: Vec<u32> = []
+            let inner = 0.0
+            for m in members[g] {
+                inner = inner + own[m.to_u64()]
+                for e in near[m.to_u64()] {
+                    let t = level[e.to.to_u64()]
+                    if t.to_u64() == g { inner = inner + e.w } else {
+                        if weight[t.to_u64()] == 0.0 { touched.push(t) }
+                        weight[t.to_u64()] = weight[t.to_u64()] + e.w
+                    }
+                }
+            }
+            let row: Vec<Near> = []
+            for t in touched {
+                row.push(Near { to: t, w: weight[t.to_u64()] })
+                weight[t.to_u64()] = 0.0
+            }
+            next.push(row)
+            next_own.push(inner)
+        }
+        near = move next
+        own = move next_own
+    }
+    net.name_groups(of)
+}
+
+/// Moves each point to the neighbouring group that gains most, until nothing moves.
+/// `own[i]` is twice the weight of links inside point `i`.
+fn one_level(near: Vec<Vec<Near>>, own: Vec<f64>) -> Vec<u32> {
+    let count = near.len()
+    let group: Vec<u32> = []
+    let degree: Vec<f64> = []
+    let all = 0.0
+    for i in 0..count {
+        group.push(i.to_u32())
+        let d = own[i]
+        for e in near[i] { d = d + e.w }
+        degree.push(d)
+        all = all + d
+    }
+    if all == 0.0 { return move group }
+    let total = degree.clone()
+    let weight = Vec.filled<f64>(count, 0.0)
+    for _ in 0..100 {
+        let moved = false
+        for i in 0..count {
+            let home = group[i]
+            let touched: Vec<u32> = []
+            for e in near[i] {
+                let g = group[e.to.to_u64()]
+                if weight[g.to_u64()] == 0.0 { touched.push(g) }
+                weight[g.to_u64()] = weight[g.to_u64()] + e.w
+            }
+            total[home.to_u64()] = total[home.to_u64()] - degree[i]
+            let best = home
+            let gain = weight[home.to_u64()] - total[home.to_u64()] * degree[i] / all
+            for g in touched {
+                let x = weight[g.to_u64()] - total[g.to_u64()] * degree[i] / all
+                if x > gain + 0.0000001 {
+                    gain = x
+                    best = g
+                }
+            }
+            for g in touched { weight[g.to_u64()] = 0.0 }
+            total[best.to_u64()] = total[best.to_u64()] + degree[i]
+            if best != home {
+                group[i] = best
+                moved = true
+            }
+        }
+        if !moved { break }
+    }
+    move group
+}
+
+/// Renames groups to 0, 1, 2 and so on, in order of first use. Returns how many there are.
+fn renumber(mut group: Vec<u32>) -> u64 {
+    let names = Vec.filled<u32>(group.len(), NONE)
+    let next = 0u32
+    for i in 0..group.len() {
+        let g = group[i].to_u64()
+        if names[g] == NONE {
+            names[g] = next
+            next = next + 1
+        }
+        group[i] = names[g]
+    }
+    next.to_u64()
+}
+
+/// Orders groups by size and names each after the file with most of its members.
+fn Net.name_groups(net: Net, raw: Vec<u32>) -> Groups {
+    let members: Vec<Vec<u32>> = []
+    for _ in raw { members.push([]) }
+    for i in 0..raw.len() {
+        if !net.nodes[i].external { members[raw[i].to_u64()].push(i.to_u32()) }
+    }
+    let order: Vec<u32> = []
+    for g in 0..members.len() { if !members[g].is_empty() { order.push(g.to_u32()) } }
+    order.sort_by_key { g => (0xffff_ffffu64 - members[g.to_u64()].len()) * 0x1_0000_0000u64 + g.to_u64() }
+    let of = Vec.filled<u32>(raw.len(), NONE)
+    let names: Vec<str> = []
+    let sizes: Vec<u32> = []
+    let used = Set.new<str>()
+    for g in 0..order.len() {
+        let inside = members[order[g].to_u64()].clone()
+        let files = Map.new<str, u32>()
+        let best = ""
+        let most = 0u32
+        for n in inside {
+            of[n.to_u64()] = g.to_u32()
+            let file = net.nodes[n.to_u64()].file.clone()
+            let c = (files.lookup(file) ?? 0u32) + 1
+            files.insert(file.clone(), c)
+            if c > most { most = c; best = file }
+        }
+        sizes.push(inside.len().to_u32())
+        let name = best.clone()
+        if !used.insert(name.clone()) {
+            let hub = net.by_degree(move inside)[0]
+            name = "${best} (${net.nodes[hub.to_u64()].name})"
+            let _ = used.insert(name.clone())
+        }
+        names.push(name)
+    }
+    Groups { of: move of, names: move names, sizes: move sizes }
+}
+
+pub fn Net.show_groups(net: Net, g: Groups) -> Answer {
+    let text = ""
+    let small = 0u64
+    for i in 0..g.names.len() {
+        if g.sizes[i] < 3 { small = small + 1 } else { text.push("${g.sizes[i]} parts  ${g.names[i]}\n") }
+    }
+    if small > 0 { text.push("and ${small} groups with only 1 or 2 parts\n") }
+    answer(if text.is_empty() { "The map is empty.\n" } else { move text })
+}
+
+/// A short written summary of the map.
+pub fn Net.report(net: Net, g: Groups) -> str {
+    let files = 0u64
+    let packages = 0u64
+    for n in net.nodes { if n.external { packages = packages + 1 } else if n.kind == DefKind.File { files = files + 1 } }
+    let calls = 0u64
+    for l in net.links { if l.relation == Relation.Calls { calls = calls + 1 } }
+    let parts = net.nodes.len() - files - packages
+    let text = "# Map of this project\n\n${files} files, ${parts} classes, functions and methods, ${calls} calls between them, ${packages} packages used.\n"
+    text.push("\n## Most connected\n\nMuch of the code depends on these, so change them with care.\n\n")
+    for n in net.hubs(10) {
+        let node = net.nodes[n.to_u64()]
+        text.push("- `${node.name}`, ${net.degree(n)} links (${node.file}:${node.line})\n")
+    }
+    text.push("\n## Files that import each other in a loop\n\n")
+    let cycles = net.cycles()
+    if cycles.is_empty() { text.push("None.\n") }
+    for i in 0..std.num.min(cycles.len(), 20) { text.push("- ${net.cycle_text(cycles[i])}\n") }
+    if cycles.len() > 20 { text.push("- and ${cycles.len() - 20} more\n") }
+    text.push("\n## Groups\n\nParts that are closely linked. Each group is named after its main file.\n\n")
+    for i in 0..g.names.len() {
+        if g.sizes[i] >= 3 && i < 40 { text.push("- ${g.names[i]}: ${g.sizes[i]} parts\n") }
+    }
+    move text
+}

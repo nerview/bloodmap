@@ -1,0 +1,50 @@
+namespace bloodmap
+
+struct SystemSource { path: str, text: str }
+
+fn systems_net(inputs: Vec<SystemSource>) -> Net needs { Ts } {
+    let files: Vec<FileFacts> = []
+    for input in inputs {
+        let lang = language_of(input.path) ?? Lang.Js
+        if parse(std.bytes.of_str(input.text), lang) is .Some(ast) {
+            files.push(extract_system(input.path, ast, lang))
+        }
+    }
+    let packages = Map.new<str, str>()
+    packages.insert("go:", "sample")
+    let p = Project.new(move files, packages)
+    let edges: Vec<Vec<Edge>> = []
+    for i in 0..p.files.len() { edges.push(p.edges(i.to_u32())) }
+    Net.new(p, edges)
+}
+
+test "Go resolves aliases, typed receivers and same-package calls across files" {
+    provide { Ts } {
+        let net = systems_net([
+            SystemSource { path: "main.go", text: "package main\nimport db \"sample/store\"\nfunc run(b *db.Bucket) { b.Flush(); db.Save() }" },
+            SystemSource { path: "store/store.go", text: "package store\ntype Bucket struct{}\nfunc (b *Bucket) Flush() { b.clear() }\nfunc (b *Bucket) clear() { Save() }" },
+            SystemSource { path: "store/save.go", text: "package store\nfunc Save() {}" },
+            SystemSource { path: "other/save.go", text: "package other\nfunc Save() {}" },
+        ])
+        assert net.show_callees("run").text.contains("Bucket.Flush")
+        assert net.show_callees("run").text.contains("store/save.go:2")
+        assert !net.show_callees("run").text.contains("other/save.go")
+        assert net.show_callees("Bucket.Flush").text.contains("Bucket.clear")
+        assert net.show_callees("Bucket.clear").text.contains("store/save.go:2")
+    }
+}
+
+test "Rust resolves grouped aliases, constructor results and self calls" {
+    provide { Ts } {
+        let net = systems_net([
+            SystemSource { path: "src/main.rs", text: "mod db; use crate::db::{Store, write as save}; fn run() { let s = Store::new(); s.send(); save(); }" },
+            SystemSource { path: "src/db.rs", text: "pub struct Store; impl Store { pub fn new() -> Self { Store } pub fn send(&self) { self.prepare(); Self::emit(); } fn prepare(&self) {} fn emit() {} } pub fn write() {}" },
+        ])
+        let result = net.show_callees("run")
+        assert result.text.contains("Store.new")
+        assert result.text.contains("Store.send")
+        assert result.text.contains("write")
+        assert net.show_callees("Store.send").text.contains("Store.prepare")
+        assert net.show_callees("Store.send").text.contains("Store.emit")
+    }
+}

@@ -1,0 +1,230 @@
+namespace bloodmap
+
+/// "No node / definition / value" in every `u32` index of this package.
+pub const NONE: u32 = 0xFFFF_FFFF
+
+@repr(C) @derive(Copy)
+pub struct Node { kind: u32, field: u32, start: u32, end: u32, row: u32, parent: u32 }
+
+@repr(transparent)
+pub struct Tree { priv raw: u64 }
+
+pub shareable extern service Ts {
+    fn parse(lang: u32, src: [u8]) -> Option<Tree> = "cg_parse"
+    fn len(t: Tree) -> u64 = "cg_len"
+    fn errors(t: Tree) -> u32 = "cg_errors"
+    fn copy(t: Tree, mut out: [Node]) -> () = "cg_copy"
+    fn free(t: Tree) -> () = "cg_free"
+    fn kind(lang: u32, name: [u8]) -> u32 = "cg_kind"
+    fn field(lang: u32, name: [u8]) -> u32 = "cg_field"
+}
+
+/// A syntax tree as a preorder array. `last[i]` is the last node inside node `i`.
+pub struct Ast { src: Vec<u8>, nodes: Vec<Node>, last: Vec<u32>, errors: u32 }
+
+@derive(Copy, Eq)
+pub enum Lang { Js, Ts, Tsx, Py, Go, Rust }
+
+fn Lang.number(l: Lang) -> u32 {
+    match l { .Js => 0, .Ts => 1, .Tsx => 2, .Py => 3, .Go => 4, .Rust => 5 }
+}
+
+pub fn parse(move src: Vec<u8>, lang: Lang) -> Option<Ast> needs { Ts } {
+    let .Some(tree) = Ts.parse(lang.number(), src.view_of()) else { return .None }
+    let count = Ts.len(tree)
+    let errors = Ts.errors(tree)
+    let nodes = Vec.filled<Node>(count, Node { kind: 0, field: 0, start: 0, end: 0, row: 0, parent: NONE })
+    Ts.copy(tree, mut nodes.items.slice_mut(0, count))
+    Ts.free(tree)
+    let last = Vec.filled<u32>(count, 0)
+    for back in 0..count {
+        let i = count - 1 - back
+        if last[i] < i.to_u32() { last[i] = i.to_u32() }
+        let p = nodes[i].parent
+        if p != NONE && last[p.to_u64()] < last[i] { last[p.to_u64()] = last[i] }
+    }
+    .Some(Ast { src: move src, nodes: move nodes, last: move last, errors })
+}
+
+pub fn Ast.kind(a: Ast, i: u32) -> u32 { a.nodes[i.to_u64()].kind }
+
+pub fn Ast.line(a: Ast, i: u32) -> u32 { a.nodes[i.to_u64()].row + 1 }
+
+pub fn Ast.text(a: Ast, i: u32) -> str {
+    let n = a.nodes[i.to_u64()]
+    let raw = std.bytes.Bytes.new()
+    raw.push_bytes(a.src.view_of()[n.start.to_u64()..n.end.to_u64()])
+    std.bytes.Bytes.into_str_lossy(move raw)
+}
+
+/// First child of `p`, or `NONE`.
+pub fn Ast.first(a: Ast, p: u32) -> u32 {
+    if a.last[p.to_u64()] > p { p + 1 } else { NONE }
+}
+
+/// Next sibling of `c`, or `NONE`.
+pub fn Ast.next(a: Ast, c: u32) -> u32 {
+    let p = a.nodes[c.to_u64()].parent
+    let n = a.last[c.to_u64()] + 1
+    if p != NONE && n <= a.last[p.to_u64()] { n } else { NONE }
+}
+
+/// Last child of `p`, or `NONE`.
+pub fn Ast.last_child(a: Ast, p: u32) -> u32 {
+    let found = NONE
+    let c = a.first(p)
+    for _ in 0..a.nodes.len() {
+        if c == NONE { break }
+        found = c
+        c = a.next(c)
+    }
+    found
+}
+
+pub fn Ast.child(a: Ast, p: u32, field: u32) -> u32 {
+    let c = a.first(p)
+    for _ in 0..a.nodes.len() {
+        if c == NONE { break }
+        if a.nodes[c.to_u64()].field == field { return c }
+        c = a.next(c)
+    }
+    NONE
+}
+
+pub fn Ast.child_of_kind(a: Ast, p: u32, kind: u32) -> u32 {
+    let c = a.first(p)
+    for _ in 0..a.nodes.len() {
+        if c == NONE { break }
+        if a.kind(c) == kind { return c }
+        c = a.next(c)
+    }
+    NONE
+}
+
+/// Text of a string literal without its quotes.
+pub fn Ast.string(a: Ast, i: u32) -> str {
+    let t = a.text(i)
+    if t.len() < 2 { return "" }
+    t[1..t.len() - 1].clone()
+}
+
+/// Grammar ids for JavaScript or TypeScript, looked up once per run.
+@derive(Copy)
+pub struct Js {
+    typed: bool,
+    function_declaration: u32, generator_function_declaration: u32, function_expression: u32,
+    generator_function: u32, arrow_function: u32, method_definition: u32,
+    class_declaration: u32, class_expression: u32, class_body: u32, class_heritage: u32, field_definition: u32,
+    program: u32, statement_block: u32, for_statement: u32, for_in_statement: u32,
+    catch_clause: u32, switch_body: u32, class_static_block: u32,
+    variable_declaration: u32, variable_declarator: u32,
+    identifier: u32, property_identifier: u32, private_property_identifier: u32,
+    shorthand_property_identifier: u32, shorthand_pattern: u32,
+    computed_property_name: u32, object_pattern: u32, array_pattern: u32, pair_pattern: u32,
+    rest_pattern: u32, assignment_pattern: u32, object_assignment_pattern: u32,
+    this: u32, super_: u32, string: u32,
+    member_expression: u32, subscript_expression: u32, call_expression: u32, new_expression: u32,
+    assignment_expression: u32, binary_expression: u32, await_expression: u32,
+    parenthesized_expression: u32, object: u32, pair: u32, spread_element: u32,
+    import_: u32, import_statement: u32, import_clause: u32, namespace_import: u32,
+    named_imports: u32, import_specifier: u32,
+    export_statement: u32, export_clause: u32, export_specifier: u32, namespace_export: u32,
+    f_name: u32, f_value: u32, f_left: u32, f_right: u32, f_key: u32, f_property: u32,
+    f_object: u32, f_index: u32, f_function: u32, f_constructor: u32, f_arguments: u32,
+    f_parameter: u32, f_parameters: u32, f_source: u32, f_alias: u32, f_declaration: u32,
+    f_kind: u32, f_consequence: u32, f_alternative: u32, ternary_expression: u32,
+    return_statement: u32, f_body: u32,
+    // TypeScript only.
+    abstract_class_declaration: u32, interface_declaration: u32, interface_body: u32, abstract_method_signature: u32,
+    method_signature: u32, extends_clause: u32, extends_type_clause: u32, required_parameter: u32,
+    optional_parameter: u32, accessibility_modifier: u32, as_expression: u32, satisfies_expression: u32,
+    non_null_expression: u32, type_annotation: u32, generic_type: u32, nested_type_identifier: u32,
+    union_type: u32, parenthesized_type: u32, type_identifier: u32, type_arguments: u32,
+    type_alias_declaration: u32, import_require_clause: u32, property_signature: u32,
+    internal_module: u32, this_type: u32,
+    f_field_name: u32, f_type: u32, f_type_arguments: u32, f_pattern: u32, f_return_type: u32, f_module: u32,
+}
+
+/// A name the grammar does not have becomes `NONE`, which no node uses.
+fn kind(l: Lang, name: str) -> u32 needs { Ts } {
+    let id = Ts.kind(l.number(), std.bytes.of_str(name).view_of())
+    if id == 0 { NONE } else { id }
+}
+
+fn field(l: Lang, name: str) -> u32 needs { Ts } {
+    let id = Ts.field(l.number(), std.bytes.of_str(name).view_of())
+    if id == 0 { NONE } else { id }
+}
+
+pub fn Js.load(l: Lang) -> Js needs { Ts } {
+    Js {
+        typed: l != Lang.Js,
+        function_declaration: kind(l, "function_declaration"),
+        generator_function_declaration: kind(l, "generator_function_declaration"),
+        function_expression: kind(l, "function_expression"), generator_function: kind(l, "generator_function"),
+        arrow_function: kind(l, "arrow_function"), method_definition: kind(l, "method_definition"),
+        class_declaration: kind(l, "class_declaration"), class_expression: kind(l, "class"),
+        class_body: kind(l, "class_body"), class_heritage: kind(l, "class_heritage"),
+        field_definition: kind(l, if l == Lang.Js { "field_definition" } else { "public_field_definition" }),
+        program: kind(l, "program"), statement_block: kind(l, "statement_block"),
+        for_statement: kind(l, "for_statement"), for_in_statement: kind(l, "for_in_statement"),
+        catch_clause: kind(l, "catch_clause"), switch_body: kind(l, "switch_body"),
+        class_static_block: kind(l, "class_static_block"),
+        variable_declaration: kind(l, "variable_declaration"), variable_declarator: kind(l, "variable_declarator"),
+        identifier: kind(l, "identifier"), property_identifier: kind(l, "property_identifier"),
+        private_property_identifier: kind(l, "private_property_identifier"),
+        shorthand_property_identifier: kind(l, "shorthand_property_identifier"),
+        shorthand_pattern: kind(l, "shorthand_property_identifier_pattern"),
+        computed_property_name: kind(l, "computed_property_name"),
+        object_pattern: kind(l, "object_pattern"), array_pattern: kind(l, "array_pattern"),
+        pair_pattern: kind(l, "pair_pattern"), rest_pattern: kind(l, "rest_pattern"),
+        assignment_pattern: kind(l, "assignment_pattern"),
+        object_assignment_pattern: kind(l, "object_assignment_pattern"),
+        this: kind(l, "this"), super_: kind(l, "super"), string: kind(l, "string"),
+        member_expression: kind(l, "member_expression"), subscript_expression: kind(l, "subscript_expression"),
+        call_expression: kind(l, "call_expression"), new_expression: kind(l, "new_expression"),
+        assignment_expression: kind(l, "assignment_expression"), binary_expression: kind(l, "binary_expression"),
+        await_expression: kind(l, "await_expression"),
+        parenthesized_expression: kind(l, "parenthesized_expression"),
+        object: kind(l, "object"), pair: kind(l, "pair"), spread_element: kind(l, "spread_element"),
+        import_: kind(l, "import"), import_statement: kind(l, "import_statement"),
+        import_clause: kind(l, "import_clause"), namespace_import: kind(l, "namespace_import"),
+        named_imports: kind(l, "named_imports"), import_specifier: kind(l, "import_specifier"),
+        export_statement: kind(l, "export_statement"), export_clause: kind(l, "export_clause"),
+        export_specifier: kind(l, "export_specifier"), namespace_export: kind(l, "namespace_export"),
+        f_name: field(l, "name"), f_value: field(l, "value"), f_left: field(l, "left"), f_right: field(l, "right"),
+        f_key: field(l, "key"), f_property: field(l, "property"), f_object: field(l, "object"),
+        f_index: field(l, "index"), f_function: field(l, "function"), f_constructor: field(l, "constructor"),
+        f_arguments: field(l, "arguments"), f_parameter: field(l, "parameter"), f_parameters: field(l, "parameters"),
+        f_source: field(l, "source"), f_alias: field(l, "alias"), f_declaration: field(l, "declaration"),
+        f_kind: field(l, "kind"), f_consequence: field(l, "consequence"),
+        f_alternative: field(l, "alternative"), ternary_expression: kind(l, "ternary_expression"),
+        return_statement: kind(l, "return_statement"), f_body: field(l, "body"),
+        abstract_class_declaration: kind(l, "abstract_class_declaration"), interface_declaration: kind(l, "interface_declaration"),
+        interface_body: kind(l, "interface_body"), abstract_method_signature: kind(l, "abstract_method_signature"),
+        method_signature: kind(l, "method_signature"), extends_clause: kind(l, "extends_clause"),
+        extends_type_clause: kind(l, "extends_type_clause"), required_parameter: kind(l, "required_parameter"),
+        optional_parameter: kind(l, "optional_parameter"), accessibility_modifier: kind(l, "accessibility_modifier"),
+        as_expression: kind(l, "as_expression"), satisfies_expression: kind(l, "satisfies_expression"),
+        non_null_expression: kind(l, "non_null_expression"), type_annotation: kind(l, "type_annotation"),
+        generic_type: kind(l, "generic_type"), nested_type_identifier: kind(l, "nested_type_identifier"),
+        union_type: kind(l, "union_type"), parenthesized_type: kind(l, "parenthesized_type"),
+        type_identifier: kind(l, "type_identifier"), type_arguments: kind(l, "type_arguments"),
+        type_alias_declaration: kind(l, "type_alias_declaration"), import_require_clause: kind(l, "import_require_clause"),
+        property_signature: kind(l, "property_signature"), internal_module: kind(l, "internal_module"),
+        this_type: kind(l, "this_type"),
+        f_field_name: field(l, if l == Lang.Js { "property" } else { "name" }),
+        f_type: field(l, "type"), f_type_arguments: field(l, "type_arguments"), f_pattern: field(l, "pattern"), f_return_type: field(l, "return_type"), f_module: field(l, "module"),
+    }
+}
+
+pub fn Js.is_function(k: Js, x: u32) -> bool {
+    x == k.arrow_function || x == k.function_expression || x == k.function_declaration
+        || x == k.method_definition || x == k.generator_function || x == k.generator_function_declaration
+        || x == k.abstract_method_signature || x == k.method_signature
+}
+
+pub fn Js.is_class(k: Js, x: u32) -> bool {
+    x == k.class_declaration || x == k.class_expression || x == k.abstract_class_declaration
+        || x == k.interface_declaration
+}

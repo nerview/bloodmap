@@ -1,0 +1,232 @@
+namespace bloodmap
+
+// Keep paths and local bindings separate until all files have been scanned.
+struct SystemUse { path: str, alias: str, line: u32, exported: bool }
+struct SystemCall { from: u32, line: u32, name: str, factory: bool }
+struct FieldType { name: str, ty: str }
+pub struct SystemFile {
+    go: bool, package_name: str, keys: Vec<str>, imports: Vec<SystemUse>, calls: Vec<SystemCall>,
+    fields: Vec<FieldType>, results: Vec<FieldType>
+}
+
+fn go_module(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
+    for line in text.lines() {
+        let fields = line.trim().replace("\t", " ").split(" ")
+        if fields.len() > 1 && fields[0] == "module" {
+            for i in 1..fields.len() {
+                if !fields[i].is_empty() { return .Some(fields[i].replace("\"", "")) }
+            }
+        }
+    }
+    .None
+}
+
+fn SystemFile.add(mut info: SystemFile, mut f: FileFacts, name: str, key: str, line: u32, owner: u32, category: DefKind) -> u32 {
+    let d = f.defs.len().to_u32()
+    f.defs.push(Def { kind: category, name: name.clone(), line, owner })
+    f.members.push(Map.new<str, u32>())
+    f.supers.push(0)
+    f.returns.push(0)
+    info.keys.push(key.clone())
+    d
+}
+
+fn child_text(a: Ast, i: u32, id: u32) -> str {
+    if i == NONE { return "" }
+    let c = a.child(i, id)
+    if c == NONE { "" } else { a.text(c) }
+}
+
+fn plain_type(name: str) -> str {
+    let parts = name.split("<")
+    let basic = parts[0].split("[")
+    let words = basic[0].trim().split(" ")
+    words[words.len() - 1].replace("&", "").replace("*", "").replace("::", ".")
+}
+
+// Expand use crate::store::{read, write as save} without treating punctuation as names.
+fn rust_use(mut info: SystemFile, a: Ast, node: u32, prefix: str, depth: u32, exported: bool) needs { Ts } {
+    if node == NONE || depth > 64 { return }
+    let k = a.kind(node)
+    if k == kind(.Rust, "scoped_use_list") {
+        let path = child_text(a, node, field(.Rust, "path"))
+        rust_use(mut info, a, a.child(node, field(.Rust, "list")), "${prefix}${path}::", depth + 1, exported)
+    } else if k == kind(.Rust, "use_list") {
+        let c = a.first(node)
+        while c != NONE {
+            rust_use(mut info, a, c, prefix, depth + 1, exported)
+            c = a.next(c)
+        }
+    } else if k == kind(.Rust, "use_as_clause") || k == kind(.Rust, "scoped_identifier")
+        || k == kind(.Rust, "identifier") || k == kind(.Rust, "self") || k == kind(.Rust, "use_wildcard") {
+        let alias = child_text(a, node, field(.Rust, "alias"))
+        let target = if alias.is_empty() { a.text(node) } else { child_text(a, node, field(.Rust, "path")) }
+        let path = "${prefix}${target}".replace("::", ".")
+        info.imports.push(SystemUse { path, alias, line: a.line(node), exported })
+    }
+}
+
+fn extract_system(path: str, a: Ast, lang: Lang) -> FileFacts needs { Ts } {
+    let go = lang == Lang.Go
+    let info = SystemFile { go, package_name: "", keys: [""], imports: [], calls: [], fields: [], results: [] }
+    let f = empty_facts(path, a.errors)
+    let name = field(lang, "name")
+    let ty = field(lang, "type")
+    let function = field(lang, "function")
+    let pattern = field(lang, "pattern")
+    let value = field(lang, "value")
+    let pkg = kind(lang, "package_clause")
+    let imp = kind(lang, if go { "import_spec" } else { "use_declaration" })
+    let module_item = kind(lang, "mod_item")
+    let implementation = kind(lang, "impl_item")
+    let type_item = kind(lang, if go { "type_spec" } else { "struct_item" })
+    let enum_item = kind(lang, "enum_item")
+    let trait_item = kind(lang, "trait_item")
+    let method = kind(lang, "method_declaration")
+    let func = kind(lang, if go { "function_declaration" } else { "function_item" })
+    let param = kind(lang, if go { "parameter_declaration" } else { "parameter" })
+    let decl = kind(lang, if go { "short_var_declaration" } else { "let_declaration" })
+    let assignment = kind(lang, "assignment_statement")
+    let reference = kind(lang, if go { "unary_expression" } else { "reference_expression" })
+    let asserted = kind(lang, "type_assertion_expression")
+    let variable = kind(lang, "var_spec")
+    let property = kind(lang, "field_declaration")
+    let call = kind(lang, "call_expression")
+    let generic = kind(lang, if go { "index_expression" } else { "generic_function" })
+    let literal = kind(lang, if go { "composite_literal" } else { "struct_expression" })
+    let classes = Map.new<str, u32>()
+    let containers = Map.new<u32, str>()
+    let owners = Vec.filled<u32>(a.nodes.len(), 0)
+    let bindings = Map.new<(u32, str), str>()
+    let factories = Map.new<(u32, str), bool>()
+    for at in 1..a.nodes.len() {
+        let i = at.to_u32()
+        let k = a.kind(i)
+        if k == pkg {
+            let id = a.child_of_kind(i, kind(lang, "package_identifier"))
+            if id != NONE { info.package_name = a.text(id) }
+        } else if k == imp {
+            if go {
+                let target = a.child(i, field(lang, "path"))
+                if target != NONE {
+                    info.imports.push(SystemUse { path: a.string(target), alias: child_text(a, i, name), line: a.line(i), exported: false })
+                }
+            } else {
+                let exported = a.child_of_kind(i, kind(lang, "visibility_modifier")) != NONE
+                rust_use(mut info, a, a.child(i, field(lang, "argument")), "", 0, exported)
+            }
+        } else if k == module_item && a.child(i, field(lang, "body")) == NONE {
+            let part = child_text(a, i, name)
+            info.imports.push(SystemUse { path: "self.${part}", alias: part.clone(), line: a.line(i), exported: false })
+        } else if k == type_item || k == enum_item || k == trait_item {
+            let id = child_text(a, i, name)
+            if id.is_empty() { continue }
+            let d = info.add(mut f, id, id, a.line(i), 0, .Class)
+            classes.insert(id.clone(), d)
+            containers.insert(i, id.clone())
+        } else if k == implementation {
+            containers.insert(i, plain_type(child_text(a, i, ty)))
+        }
+    }
+    for at in 1..a.nodes.len() {
+        let i = at.to_u32()
+        let k = a.kind(i)
+        let parent = a.nodes[at].parent
+        let owner = owners[parent.to_u64()]
+        owners[at] = owner
+        if k == property && go {
+            let record = a.nodes[parent.to_u64()].parent
+            if record == NONE { continue }
+            let .Some(class) = containers.lookup(a.nodes[record.to_u64()].parent) else { continue }
+            let id = child_text(a, i, name)
+            let field_type = plain_type(child_text(a, i, ty))
+            if !id.is_empty() && !field_type.is_empty() && !field_type.contains(".") {
+                info.fields.push(FieldType { name: "${class}.${id}", ty: field_type })
+            }
+        } else if k == func || k == method {
+            let id = child_text(a, i, name)
+            if id.is_empty() { continue }
+            let class = ""
+            if go && k == method {
+                let recv = a.child(i, field(lang, "receiver"))
+                if recv != NONE { class = plain_type(child_text(a, a.child_of_kind(recv, param), ty)) }
+            } else if !go {
+                let grand = a.nodes[parent.to_u64()].parent
+                class = containers.lookup(grand) ?? ""
+            }
+            let key = if class.is_empty() { id.clone() } else { "${class}.${id}" }
+            if go && k == func {
+                let result = plain_type(child_text(a, i, field(lang, "result")))
+                if !result.is_empty() && !result.contains(".") && !result.contains(")") {
+                    info.results.push(FieldType { name: id.clone(), ty: result })
+                }
+            }
+            let type_id = classes.lookup(class) ?? 0
+            let label = if type_id == 0 { key.clone() } else { id.clone() }
+            let d = info.add(mut f, label, key, a.line(i), if type_id == 0 { owner } else { type_id },
+                if type_id == 0 { .Function } else { .Method })
+            owners[at] = d
+            if !class.is_empty() {
+                bindings.insert((d, "self"), class.clone())
+                bindings.insert((d, "Self"), class.clone())
+            }
+        } else if k == param || k == decl || k == variable || k == assignment {
+            let go_binding = go && (k == decl || k == assignment)
+            let id = if !go { child_text(a, i, pattern) }
+                else if go_binding { child_text(a, i, field(lang, "left")) }
+                else { child_text(a, i, name) }
+            if id.is_empty() { continue }
+            let class = plain_type(child_text(a, i, ty))
+            let factory = false
+            if class.is_empty() {
+                let rhs = a.child(i, if go_binding { field(lang, "right") } else { value })
+                if rhs != NONE {
+                    let item = if go { a.first(rhs) } else { rhs }
+                    if item != NONE && a.kind(item) == reference {
+                        item = a.child(item, if go { field(lang, "operand") } else { value })
+                    }
+                    if item != NONE && a.kind(item) == literal {
+                        class = plain_type(child_text(a, item, if go { ty } else { name }))
+                    } else if item != NONE && a.kind(item) == asserted {
+                        class = plain_type(child_text(a, item, ty))
+                    } else if item != NONE && a.kind(item) == call {
+                        let creator = child_text(a, item, function)
+                        if creator.ends_with("::new") { class = plain_type(creator[0..creator.len() - 5]) }
+                        if go && creator != "new" && !creator.contains(".") {
+                            factory = true
+                            class = creator.clone()
+                        } else if go && creator == "new" {
+                            let args = a.child(item, field(lang, "arguments"))
+                            if args != NONE && a.first(args) != NONE {
+                                let target = a.next(a.first(args))
+                                if target != NONE { class = plain_type(a.text(target)) }
+                            }
+                        }
+                    }
+                }
+            }
+            if k == assignment && class.is_empty() { continue }
+            let local = id.trim().replace("mut ", "")
+            bindings.insert((owner, local.clone()), class.clone())
+            factories.insert((owner, local.clone()), factory)
+        } else if k == call {
+            let callee = a.child(i, function)
+            if callee == NONE { continue }
+            if a.kind(callee) == generic { callee = a.child(callee, if go { field(lang, "operand") } else { function }) }
+            if callee == NONE { continue }
+            let text = a.text(callee).replace("::", ".").replace("\n", "").replace("\t", "").replace(" ", "")
+            if text.is_empty() || text.contains("(") { continue }
+            let parts = text.split(".")
+            let target = text.clone()
+            if bindings.lookup((owner, parts[0].clone())) is .Some(class) {
+                if class.is_empty() || parts.len() < 2 { continue }
+                target = "${class}${text[parts[0].len()..text.len()]}"
+            }
+            let factory = factories.lookup((owner, parts[0].clone())) ?? false
+            info.calls.push(SystemCall { from: owner, line: a.line(i), name: target, factory })
+        }
+    }
+    f.system = .Some(move info)
+    move f
+}

@@ -1,0 +1,31 @@
+Package {
+    name: "bloodmap"
+    version: "0.2.0"
+    entry: "bloodmap.main"
+    ffi: Ffi {
+        symbols: ["cg_*"]
+        common: Link {
+            c_sources: [
+                "csrc/bridge.c",
+                "vendor/tree-sitter/lib/src/lib.c",
+                "vendor/tree-sitter-javascript/src/parser.c",
+                "vendor/tree-sitter-javascript/src/scanner.c",
+                "vendor/tree-sitter-typescript/typescript/src/parser.c",
+                "vendor/tree-sitter-typescript/typescript/src/scanner.c",
+                "vendor/tree-sitter-typescript/tsx/src/parser.c",
+                "vendor/tree-sitter-typescript/tsx/src/scanner.c",
+                "vendor/tree-sitter-python/src/parser.c",
+                "vendor/tree-sitter-python/src/scanner.c",
+                "vendor/tree-sitter-go/src/parser.c",
+                "vendor/tree-sitter-rust/src/parser.c",
+                "vendor/tree-sitter-rust/src/scanner.c",
+            ]
+            include_dirs: [
+                "vendor/tree-sitter/lib/include",
+                "vendor/tree-sitter/lib/src",
+                "vendor/tree-sitter-javascript/src",
+            ]
+            c_flags: ["-O2", "-DNDEBUG"]
+        }
+    }
+}

@@ -1,0 +1,380 @@
+namespace bloodmap
+
+struct ParseFailed {}
+
+struct Source { path: str, text: str }
+
+test "an emitted js import resolves to tsx without changing the directory" {
+    provide { Ts } {
+        let paths = Map.new<str, u32>()
+        paths.insert("lib.tsdir/util.tsx", 1)
+        paths.insert("lib.tsxdir/util.tsx", 2)
+        assert resolve(paths, Map.new<str, str>(), "app.ts", "./lib.tsdir/util.js") == 1
+    }
+}
+
+/// Every edge of `relation` as "from -> to", in file and source order.
+fn edges_of(sources: Vec<Source>, relation: Relation) -> str needs { Ts } {
+    let k = Js.load(.Js)
+    let files: Vec<FileFacts> = []
+    for s in sources {
+        let .Some(a) = parse(std.bytes.of_str(s.text), .Js) else { return "parse failed" }
+        files.push(extract(s.path, a, k))
+    }
+    edge_text(move files, relation)
+}
+
+fn edge_text(move files: Vec<FileFacts>, relation: Relation) -> str {
+    let p = Project.new(move files, Map.new<str, str>())
+    let out: Vec<str> = []
+    for i in 0..p.files.len() {
+        for e in p.edges(i.to_u32()) {
+            if e.relation == relation {
+                let from = p.files[e.file.to_u64()].defs[e.from.to_u64()].name.clone()
+                let to = if e.to_file == NONE { e.external.clone() }
+                    else { p.files[e.to_file.to_u64()].defs[e.to.to_u64()].name.clone() }
+                out.push("${from} -> ${to}")
+            }
+        }
+    }
+    std.text.join(out, ", ")
+}
+
+fn calls(text: str) -> str needs { Ts } {
+    edges_of([Source { path: "a.js", text: text.clone() }], .Calls)
+}
+
+fn calls_across(a: str, b: str) -> str needs { Ts } {
+    edges_of([Source { path: "a.js", text: a.clone() }, Source { path: "lib/b.js", text: b.clone() }], .Calls)
+}
+
+test "calls plain functions, including ones defined later" {
+    provide { Ts } { assert calls("function a() { b() }\nconst b = () => c()\nfunction c() {}") == "a -> b, b -> c" }
+}
+
+test "a parameter or local with the same name hides a function" {
+    provide { Ts } {
+        assert calls("function cb() {}\nfunction run(cb) { cb() }") == ""
+        assert calls("function cb() {}\nfunction run() { const cb = other(); cb() }") == ""
+        assert calls("function cb() {}\nfunction run() { try {} catch (cb) { cb() } }") == ""
+    }
+}
+
+test "block scope ends with its block" {
+    provide { Ts } { assert calls("function f() {}\nfunction run() { { let f = 1 } f() }") == "run -> f" }
+}
+
+test "methods, inheritance, super and private methods" {
+    provide { Ts } {
+        let src = "class A { constructor() {} go() {} }\nclass B extends A { constructor() { super(); this.go(); this.#p() } #p() { super.go() } }"
+        assert calls(src) == "constructor -> constructor, constructor -> go, constructor -> #p, #p -> go"
+    }
+}
+
+test "arrow functions keep this, plain functions do not" {
+    provide { Ts } {
+        assert calls("class A { go() {} run() { x(() => this.go()) } }") == "run -> go"
+        assert calls("class A { go() {} run() { x(function () { this.go() }) } }") == ""
+    }
+}
+
+test "instances held in variables and fields" {
+    provide { Ts } {
+        assert calls("class A { go() {} }\nfunction f() { const a = new A(); a.go() }") == "f -> A, f -> go"
+        assert calls("class A { go() {} }\nclass B { constructor() { this.a = new A() } f() { this.a.go() } }")
+            == "constructor -> A, f -> go"
+    }
+}
+
+test "symbol-named methods" {
+    provide { Ts } { assert calls("const _go = Symbol()\nclass A { [_go]() {} run() { this[_go]() } }") == "run -> [_go]" }
+}
+
+test "prototype methods" {
+    provide { Ts } {
+        assert calls("function A() {}\nA.prototype.go = function () {}\nA.prototype.run = function run() { new A().go() }")
+            == "A.run -> A.go, A.run -> A"
+    }
+}
+
+test "CommonJS exports in each common shape" {
+    provide { Ts } {
+        assert calls_across("const b = require('./lib/b')\nb.f()", "exports.f = function () {}") == "a.js -> exports.f"
+        assert calls_across("const { f: g } = require('./lib/b.js')\ng()", "function f() {}\nmodule.exports = { f }") == "a.js -> f"
+        assert calls_across("const f = require('./lib/b')\nf()", "module.exports = f\nfunction f() {}") == "a.js -> f"
+        assert calls_across("require('./lib/b').f()", "module.exports = { f() {} }") == "a.js -> f"
+    }
+}
+
+test "ES module imports" {
+    provide { Ts } {
+        assert calls_across("import d, { f as g } from './lib/b.js'\nd(); g()", "export function f() {}\nexport default function m() {}")
+            == "a.js -> m, a.js -> f"
+        assert calls_across("import * as b from './lib/b.js'\nb.f()", "const f = () => 1\nexport { f }") == "a.js -> f"
+    }
+}
+
+test "imports that point at each other do not loop forever" {
+    provide { Ts } {
+        assert calls_across("module.exports = require('./lib/b')\nmodule.exports.x()", "module.exports = require('../a')") == ""
+        assert calls("let a = b\nlet b = a\na()") == ""
+        assert calls("class A extends A { go() { super.go() } }") == "go -> go"
+    }
+}
+
+test "imports and external packages" {
+    provide { Ts } {
+        let files: Vec<Source> = [
+            Source { path: "a.js", text: "const { f } = require('./lib/b')\nconst fs = require('fs')" },
+            Source { path: "lib/b.js", text: "exports.f = () => 1" },
+        ]
+        assert edges_of(files, .ImportsFrom) == "a.js -> b.js, a.js -> fs"
+    }
+}
+
+test "broken and empty files give a graph instead of a crash" {
+    provide { Ts } {
+        assert calls("") == ""
+        assert calls("function (((") == ""
+        assert calls("class { [") == ""
+        assert calls("export default") == ""
+    }
+}
+
+test "ids stay unique and the output is valid JSON" {
+    provide { Ts } {
+        let .Some(a) = parse(std.bytes.of_str("const o = { f() {}, g: { f() {} } }\nfunction f() {} function f() {}\nclass \"q"), .Js) else { fail ParseFailed {} }
+        let p = Project.new([extract("a\"b.js", a, Js.load(.Js))], Map.new<str, str>())
+        let net = Net.new(p, [p.edges(0)])
+        let text = emit(net, net.groups()).to_str()?
+        let _ = std.json.format_pretty(text)?
+        assert text.contains("a\\\"b.js::f@2")
+    }
+}
+
+test "a static method and a normal method can share a name" {
+    provide { Ts } {
+        let src = "class A {\n static go() { this.go(); A.make() }\n go() { this.go() }\n static make() {} }\nclass B extends A { static run() { super.make(); this.make() } }"
+        assert calls(src) == "go -> go, go -> make, go -> go, run -> make"
+        assert calls("class A { static only() {} }\nnew A().only()") == "a.js -> A"
+    }
+}
+
+test "either side of a condition can be the function" {
+    provide { Ts } { assert calls("function a() {}\nconst f = flag ? a : null\nf()") == "a.js -> a" }
+}
+
+test "a folder import uses its package.json main" {
+    provide { Ts } {
+        let paths = Map.new<str, u32>()
+        paths.insert("lib/start.js", 7)
+        let mains = Map.new<str, str>()
+        mains.insert("", "lib/start.js")
+        assert resolve(paths, mains, "bin/run.js", "../") == 7
+        assert resolve(paths, mains, "bin/run.js", "../lib/start") == 7
+        assert resolve(paths, mains, "bin/run.js", "start") == NONE
+    }
+}
+
+test "a module that re-exports another is followed to the end" {
+    provide { Ts } {
+        let files: Vec<Source> = [
+            Source { path: "a.js", text: "const A = require('./b')\nnew A()" },
+            Source { path: "b.js", text: "module.exports = require('./c')" },
+            Source { path: "c.js", text: "module.exports = class A {}" },
+        ]
+        assert edges_of(files, .Calls) == "a.js -> module.exports"
+    }
+}
+
+fn net_of(sources: Vec<Source>) -> Net needs { Ts } {
+    let k = Js.load(.Js)
+    let files: Vec<FileFacts> = []
+    for s in sources {
+        if parse(std.bytes.of_str(s.text), .Js) is .Some(a) { files.push(extract(s.path, a, k)) }
+    }
+    let p = Project.new(move files, Map.new<str, str>())
+    let edges: Vec<Vec<Edge>> = []
+    for i in 0..p.files.len() { edges.push(p.edges(i.to_u32())) }
+    Net.new(p, edges)
+}
+
+fn small_net() -> Net needs { Ts } {
+    net_of([
+        Source { path: "a.js", text: "import { stop } from './lib/b.js'\nexport function go() { step() }\nfunction step() { stop() }\nfunction alone() {}" },
+        Source { path: "lib/b.js", text: "import { go } from '../a.js'\nimport fs from 'fs'\nexport function stop() {}\nexport class Box { constructor() {} open() { stop() } }\nnew Box()" },
+    ])
+}
+
+test "find accepts names, Class.method, files and FILE:NAME" {
+    provide { Ts } {
+        let net = small_net()
+        assert net.show_find("open").text == "lib/b.js:4  Box.open\n"
+        assert net.show_find("Box.open()").text == "lib/b.js:4  Box.open\n"
+        assert net.show_find("b.js:stop").text == "lib/b.js:3  stop\n"
+        assert net.show_find("b.js").text == "lib/b.js\n"
+        assert net.show_find("BOX").text == "lib/b.js:4  Box\n"
+        assert net.show_find("a.js:stop").code == 4
+        assert net.show_find("").code == 4
+        assert net.show_find("ste").text.contains("a.js:3  step")
+    }
+}
+
+test "a name may contain a colon, and prototype methods carry their class" {
+    provide { Ts } {
+        let net = net_of([Source { path: "r.js", text: "const o = { 'Program:exit'() {} }\nfunction Run() {}\nRun.prototype.fail = function () {}" }])
+        assert net.show_find("Program:exit").code == 0
+        assert net.show_find("Run.fail").text == "r.js:3  Run.fail\n"
+        assert net.show_find("fail").text == "r.js:3  Run.fail\n"
+    }
+}
+
+test "callers of a class include whoever creates it" {
+    provide { Ts } {
+        let net = small_net()
+        assert net.show_callers("Box").text == "lib/b.js:4  Box\n  called by 1:\n    lib/b.js:5\n"
+        assert net.show_callees("step").text == "a.js:3  step\n  calls 1:\n    a.js:3  stop  (lib/b.js:3)\n"
+        assert net.show_callers("alone").text.contains("no callers found")
+        assert net.show_importers("b.js").text == "lib/b.js\n  imported by 1:\n    a.js:1\n"
+    }
+}
+
+test "path follows calls, and affected walks back" {
+    provide { Ts } {
+        let net = small_net()
+        assert net.show_path("go", "stop").text == "a.js:2  go\n  calls  a.js:3  step\n  calls  lib/b.js:3  stop\n"
+        assert net.show_path("stop", "alone").text.contains("contains  a.js:4  alone")
+        assert net.show_affected("stop", 1).text.contains("a.js:3  step")
+        assert !net.show_affected("stop", 1).text.contains("a.js:2  go")
+        assert net.show_affected("stop", 2).text.contains("a.js:2  go")
+    }
+}
+
+test "import loops are found once" {
+    provide { Ts } { assert small_net().show_cycles().text == "a.js -> lib/b.js -> a.js\n" }
+}
+
+test "two separate files make two groups, and packages have none" {
+    provide { Ts } {
+        let net = net_of([
+            Source { path: "x.js", text: "import 'fs'\nfunction a() { b() }\nfunction b() { a() }" },
+            Source { path: "y.js", text: "function c() { d() }\nfunction d() { c() }\nfunction e() { c() }" },
+        ])
+        let g = net.groups()
+        assert g.names == ["y.js", "x.js"]
+        assert g.sizes == [4, 3]
+        assert g.of[g.of.len() - 1] == NONE
+        assert net_of([]).groups().names.is_empty()
+    }
+}
+
+test "a file name cannot break out of the page" {
+    provide { Ts } {
+        let net = net_of([Source { path: "</script><b>.js", text: "function f() {}" }])
+        let text = page(net, net.groups()).to_str()?
+        assert !text.contains("</script><b>")
+        assert text.contains("\\u003c/script>")
+    }
+}
+
+fn ts_calls(text: str) -> str needs { Ts } {
+    let .Some(a) = parse(std.bytes.of_str(text), .Ts) else { return "parse failed" }
+    edge_text([extract("a.ts", a, Js.load(.Ts))], .Calls)
+}
+
+/// Edges of `relation` between Python files.
+fn py_edges(sources: Vec<Source>, relation: Relation) -> str needs { Ts } {
+    let k = Py.load()
+    let files: Vec<FileFacts> = []
+    for s in sources {
+        let .Some(a) = parse(std.bytes.of_str(s.text), .Py) else { return "parse failed" }
+        files.push(extract_python(s.path, a, k))
+    }
+    edge_text(move files, relation)
+}
+
+fn py_calls(text: str) -> str needs { Ts } { py_edges([Source { path: "a.py", text: text.clone() }], .Calls) }
+
+test "TypeScript: types say which method runs" {
+    provide { Ts } {
+        assert ts_calls("class A { go(): void {} }\nfunction f(a: A) { a.go() }") == "f -> go"
+        assert ts_calls("class A { go() {} }\nclass B { constructor(private a: A) {} run() { this.a.go() } }") == "run -> go"
+        assert ts_calls("class A { go() {} }\nfunction make(): A { return null! }\nfunction f() { make().go() }") == "f -> go, f -> make"
+        assert ts_calls("interface I { go(): void }\nfunction f(a: I) { a.go() }") == "f -> go"
+        assert ts_calls("abstract class A { go() {} }\nclass B extends A { run() { this.go() } }") == "run -> go"
+    }
+}
+
+test "TypeScript: casts, namespaces and overloads" {
+    provide { Ts } {
+        assert ts_calls("function a() {}\nfunction f() { (a as any)(); a!() }") == "f -> a"
+        assert ts_calls("namespace N { export function a() {} }\nfunction f() { N.a() }") == "f -> a"
+        assert ts_calls("function a(x: string): void\nfunction a(x: number): void\nfunction a(x: any) {}\na(1)") == "a.ts -> a"
+    }
+}
+
+test "TypeScript files are found by their JavaScript names" {
+    provide { Ts } {
+        let k = Js.load(.Ts)
+        let .Some(a) = parse(std.bytes.of_str("import { go } from './b.js'\ngo()"), .Ts) else { fail ParseFailed {} }
+        let .Some(b) = parse(std.bytes.of_str("export function go() {}"), .Ts) else { fail ParseFailed {} }
+        assert edge_text([extract("a.ts", a, k), extract("b.ts", b, k)], .Calls) == "a.ts -> go"
+    }
+}
+
+test "Python: self, class methods, super and inheritance" {
+    provide { Ts } {
+        assert py_calls("class A:\n  def go(self): pass\nclass B(A):\n  def run(self):\n    self.go()\n    super().go()") == "run -> go"
+        assert py_calls("class A:\n  def a(self): pass\nclass M:\n  def b(self): pass\nclass C(A, M):\n  def run(self): self.b()") == "run -> b"
+        assert py_calls("class A:\n  @classmethod\n  def make(cls): return cls()\n  def go(self): pass\nA.make().go()") == "make -> A, a.py -> go, a.py -> make"
+        assert py_calls("class A:\n  def __init__(self): pass\nA()") == "a.py -> __init__"
+    }
+}
+
+test "Python: a class body's names are not visible in its methods" {
+    provide { Ts } {
+        assert py_calls("def go(): pass\nclass A:\n  def go(self): pass\n  def run(self): go()") == "run -> go"
+        assert py_calls("class A:\n  def go(self): pass\n  def run(self): go()") == ""
+        assert py_calls("def cb(): pass\ndef run(cb): cb()") == ""
+    }
+}
+
+test "Python: fields, hints, with, properties and decorators" {
+    provide { Ts } {
+        let a = "class A:\n  def go(self): pass\n"
+        assert py_calls("${a}class B:\n  def __init__(self): self.a = A()\n  def run(self): self.a.go()") == "__init__ -> A, run -> go"
+        assert py_calls("${a}def f(x: A | None): x.go()") == "f -> go"
+        assert py_calls("${a}def f(x: 'A'): x.go()") == "f -> go"
+        assert py_calls("${a}def f():\n  with A() as x: x.go()") == "f -> A, f -> go"
+        assert py_calls("${a}class B:\n  @property\n  def a(self): return A()\n  def run(self): self.a.go()") == "a -> A, run -> go"
+        assert py_calls("def wrap(f): return f\n@wrap\ndef g(): pass") == "a.py -> wrap"
+    }
+}
+
+test "Python: a part to mix in finds methods of the class that uses it" {
+    provide { Ts } {
+        assert py_calls("class Mix:\n  def run(self): self.go()\nclass Base:\n  def go(self): pass\nclass C(Mix, Base): pass") == "run -> go"
+    }
+}
+
+test "Python: a variable built from itself does not loop" {
+    provide { Ts } { assert py_calls("def f(n):\n  while n: n = n.next or n.prev\n  n.go()") == "" }
+}
+
+test "Python: packages, relative imports, submodules and star imports" {
+    provide { Ts } {
+        let b = Source { path: "pkg/b.py", text: "def go(): pass" }
+        let init = Source { path: "pkg/__init__.py", text: "from .b import go" }
+        for text in ["from pkg import go\ngo()", "import pkg.b\npkg.b.go()", "from pkg import b\nb.go()", "from pkg.b import *\ngo()", "import pkg as p\np.go()"] {
+            assert py_edges([init.clone(), b.clone(), Source { path: "main.py", text: text.clone() }], .Calls) == "main.py -> go"
+        }
+        assert py_edges([init.clone(), b.clone(), Source { path: "pkg/c.py", text: "from . import b\nb.go()" }], .Calls) == "c.py -> go"
+        assert py_edges([Source { path: "src/lib/__init__.py", text: "def go(): pass" }, Source { path: "tests/t.py", text: "import lib\nlib.go()" }], .Calls) == "t.py -> go"
+    }
+}
+
+test "Python: a mixed-in class whose parent comes from a call" {
+    provide { Ts } {
+        assert py_calls("def base(): return A\nclass A:\n  def go(self): pass\nclass B(base()):\n  pass\nB().go()") == "B -> base, a.py -> go, a.py -> B"
+    }
+}

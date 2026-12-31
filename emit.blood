@@ -1,0 +1,74 @@
+namespace bloodmap
+
+fn put(mut out: std.bytes.Bytes, s: str) { std.json.push_str_with(mut out, s, std.json.PutStrOptions {}) }
+
+/// `path::Class.method`, with the line added when two definitions share a name.
+fn ids(f: FileFacts) -> Vec<str> {
+    let out: Vec<str> = [f.path.clone()]
+    let used = Set.new<str>()
+    let quals: Vec<str> = [""]
+    for d in 1..f.defs.len() {
+        let def = f.defs[d]
+        let outer = quals[def.owner.to_u64()].clone()
+        let qual = if outer.is_empty() { def.name.clone() } else { "${outer}.${def.name}" }
+        let id = "${f.path}::${qual}"
+        if !used.insert(id.clone()) {
+            id = "${id}@${def.line}"
+            if !used.insert(id.clone()) { id = "${id}#${d}"; let _ = used.insert(id.clone()) }
+        }
+        out.push(id)
+        quals.push(qual)
+    }
+    out
+}
+
+fn label(d: Def) -> str {
+    match d.kind {
+        .File | .Class | .Section => d.name.clone(),
+        .Function => "${d.name}()",
+        .Method => ".${d.name}()",
+    }
+}
+
+fn Relation.text(r: Relation) -> str {
+    match r {
+        .Contains => "contains", .Method => "method", .Calls => "calls",
+        .ImportsFrom => "imports_from", .Imports => "imports", .Inherits => "inherits",
+        .Mentions => "references",
+    }
+}
+
+/// Node-link JSON with the field names Graphify uses, so its queries can read it.
+pub fn emit(net: Net, groups: Groups) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"directed\":true,\"multigraph\":false,\"graph\":{\"schema_version\":1},\"nodes\":[")
+    for i in 0..net.nodes.len() {
+        let n = net.nodes[i]
+        out.push_str(if i == 0 { "\n" } else { ",\n" })
+        out.push_str("{\"id\":")
+        put(mut out, n.id)
+        out.push_str(",\"label\":")
+        put(mut out, n.label)
+        if n.external {
+            out.push_str(",\"file_type\":\"concept\",\"type\":\"external\",\"external\":true,\"source_file\":\"\"}")
+            continue
+        }
+        out.push_str(if is_document(n.file) { ",\"file_type\":\"document\",\"source_file\":" } else { ",\"file_type\":\"code\",\"source_file\":" })
+        put(mut out, n.file)
+        out.push_str(",\"source_location\":\"L${n.line}\",\"community\":${groups.of[i]}}")
+    }
+    out.push_str("],\"links\":[")
+    for i in 0..net.links.len() {
+        let l = net.links[i]
+        out.push_str(if i == 0 { "\n" } else { ",\n" })
+        out.push_str("{\"source\":")
+        put(mut out, net.nodes[l.from.to_u64()].id)
+        out.push_str(",\"target\":")
+        put(mut out, net.nodes[l.to.to_u64()].id)
+        out.push_str(",\"relation\":\"${l.relation.text()}\",\"confidence\":\"EXTRACTED\",\"confidence_score\":1.0,\"source_file\":")
+        put(mut out, net.nodes[l.from.to_u64()].file)
+        out.push_str(",\"source_location\":\"L${l.line}\",\"weight\":1.0}")
+    }
+    out.push_str("],\"hyperedges\":[]}\n")
+    move out
+}

@@ -1,0 +1,279 @@
+namespace bloodmap
+
+const VERSION: str = "0.2.0"
+
+const USAGE: str = "bloodmap maps JavaScript, TypeScript, Python, Go and Rust projects, and their Markdown documents.
+
+Make the map:
+  bloodmap FOLDER                 writes map.html, REPORT.md and graph.json to FOLDER/bloodmap-out
+  bloodmap FOLDER OUTPUT.json     writes only the graph, to a file you choose
+
+Ask about a project (in the current folder, or add --in FOLDER):
+  bloodmap ask QUESTION            the parts that fit a question in plain words (--budget N tokens)
+  bloodmap find NAME              where something is
+  bloodmap callers NAME           what calls it
+  bloodmap callees NAME           what it calls
+  bloodmap affected NAME          what could break if it changes (--depth N, usually 2)
+  bloodmap path A B               how A leads to B
+  bloodmap explain NAME           everything about one thing
+  bloodmap outline FILE           what a file contains
+  bloodmap importers FILE         which files import it
+  bloodmap section NAME           the text under a heading in a document
+  bloodmap hubs                   the most connected parts (--top N, usually 10)
+  bloodmap cycles                 files that import each other in a loop
+  bloodmap groups                 parts that belong together
+
+Connect an AI assistant:
+  bloodmap setup [FOLDER]         adds bloodmap to the project's .mcp.json
+  bloodmap serve [FOLDER]         answers an assistant (it starts this by itself)
+
+NAME can be fail, Runner.fail, runner.js or runner.js:fail.
+"
+
+const SKIPPED: [str; 5] = ["node_modules", "graphify-out", "bloodmap-out", "__pycache__", "site-packages"]
+
+/// The language of a file, by its ending. Type-only `.d.ts` files hold no code.
+fn language_of(name: str) -> Option<Lang> {
+    if name.ends_with(".go") { return .Some(.Go) }
+    if name.ends_with(".rs") { return .Some(.Rust) }
+    if name.ends_with(".js") || name.ends_with(".mjs") || name.ends_with(".cjs") || name.ends_with(".jsx") { return .Some(.Js) }
+    if name.ends_with(".d.ts") || name.ends_with(".d.mts") || name.ends_with(".d.cts") { return .None }
+    if name.ends_with(".py") { return .Some(.Py) }
+    if name.ends_with(".tsx") { return .Some(.Tsx) }
+    if name.ends_with(".ts") || name.ends_with(".mts") || name.ends_with(".cts") { return .Some(.Ts) }
+    .None
+}
+
+/// Grammar ids for every language.
+@derive(Copy)
+struct Grammars { js: Js, ts: Js, tsx: Js, py: Py }
+
+struct Sources { paths: Vec<str>, mains: Map<str, str> }
+
+/// The `main` file a `package.json` names, if any.
+fn package_main(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let text = std.sys.Fs.read(path)?
+        .Some(std.json.Cursor.new(text.view_of()).field("main")?.as_str()?)
+    } catch { _ => .None }
+}
+
+/// Relative paths of every supported file under `root`, sorted. Skips hidden folders,
+/// dependencies and links.
+fn find_sources(root: str) -> Sources needs { std.sys.Fs } fails { std.sys.IoError } {
+    let mains = Map.new<str, str>()
+    let found: Vec<str> = []
+    let dirs: Vec<str> = [""]
+    let at = 0u64
+    while at < dirs.len() {
+        let dir = dirs[at].clone()
+        at = at + 1
+        let entries = std.sys.Fs.list("${root}/${dir}")?
+        // A Python virtual environment holds other people's packages.
+        let borrowed = false
+        for e in entries { if e.name == "pyvenv.cfg" && !dir.is_empty() { borrowed = true } }
+        if borrowed { continue }
+        for e in entries {
+            let path = "${dir}${e.name}"
+            if e.kind is .Dir {
+                let skip = e.name.starts_with(".")
+                for s in SKIPPED { if e.name == s { skip = true } }
+                if !skip { dirs.push("${path}/") }
+            } else if e.kind is .File && (language_of(e.name) is .Some(_) || is_document(e.name)) { found.push(path) }
+            else if e.kind is .File && e.name == "go.mod" {
+                if go_module("${root}/${path}") is .Some(m) { mains.insert("go:${dir}", m.clone()) }
+            } else if e.kind is .File && e.name == "package.json" {
+                if package_main("${root}/${path}") is .Some(m) { mains.insert(dir.clone(), m.clone()) }
+            }
+        }
+    }
+    let whole = std.sys.Fs.resolve(root)?.replace("\\", "/")
+    mains.insert("/", file_name(whole))
+    found.sort()
+    Sources { paths: found, mains }
+}
+
+struct Loaded { facts: Option<FileFacts>, problem: str }
+
+fn load(root: str, path: str, g: Grammars) -> Loaded needs { std.sys.Fs, Ts } {
+    let src = try { std.sys.Fs.read("${root}/${path}")? } catch {
+        _ => return Loaded { facts: .None, problem: "could not read ${path}" },
+    }
+    if is_document(path) {
+        let text = std.bytes.Bytes.new()
+        text.push_bytes(src.view_of())
+        return Loaded { facts: .Some(extract_document(path, std.bytes.Bytes.into_str_lossy(move text))), problem: "" }
+    }
+    let lang = language_of(path) ?? Lang.Js
+    let .Some(ast) = parse(move src, lang) else {
+        return Loaded { facts: .None, problem: "could not parse ${path}" }
+    }
+    if lang == Lang.Go || lang == Lang.Rust {
+        return Loaded { facts: .Some(extract_system(path, ast, lang)), problem: "" }
+    }
+    Loaded { facts: .Some(match lang {
+        .Py => extract_python(path, ast, g.py),
+        .Tsx => extract(path, ast, g.tsx),
+        .Ts => extract(path, ast, g.ts),
+        _ => extract(path, ast, g.js),
+    }), problem: "" }
+}
+
+struct Built { net: Net, files: u64, broken: u64 }
+
+/// Reads every file under `root` and connects them.
+fn build(root: str) -> Built needs { std.sys.Fs, std.sys.Stdio, Ts, std.tasks.Tasks } fails { std.sys.IoError } {
+    let g = Grammars { js: Js.load(.Js), ts: Js.load(.Ts), tsx: Js.load(.Tsx), py: Py.load() }
+    let Sources { paths, mains } = find_sources(root)?
+    let loaded = std.tasks.par_map_dynamic(paths, 1) { path => load(root, path, g) }
+    let files: Vec<FileFacts> = []
+    let broken = 0u64
+    for l in move loaded {
+        let Loaded { facts, problem } = move l
+        if !problem.is_empty() { std.sys.Stdio.eprintln("warning: ${problem}") }
+        if move facts is .Some(f) {
+            if f.errors > 0 { broken = broken + 1 }
+            files.push(move f)
+        }
+    }
+    let project = Project.new(move files, mains)
+    let count = project.files.len()
+    let order: Vec<u32> = []
+    for i in 0..count { order.push(i.to_u32()) }
+    let edges = std.tasks.par_map_dynamic(order, 4) { i => project.edges(i) }
+    Built { net: Net.new(project, edges), files: count, broken }
+}
+
+/// How many names each command takes, or nothing if it is not a command.
+fn names_for(command: str) -> Option<u64> {
+    match command {
+        "hubs" | "cycles" | "groups" => .Some(0),
+        "find" | "callers" | "callees" | "affected" | "explain" | "outline" | "importers" | "ask" | "section" => .Some(1),
+        "path" => .Some(2),
+        _ => .None,
+    }
+}
+
+struct Asked { names: Vec<str>, root: str, depth: u64, top: u64, budget: u64 }
+
+fn read_question(args: Vec<str>) -> Option<Asked> {
+    let a = Asked { names: [], root: ".", depth: 2, top: 10, budget: 2000 }
+    let i = 1u64
+    while i < args.len() {
+        let word = args[i].clone()
+        i = i + 1
+        if !word.starts_with("--") { a.names.push(word); continue }
+        if i >= args.len() { return .None }
+        let value = args[i].clone()
+        i = i + 1
+        if word == "--in" { a.root = value; continue }
+        let number = try { std.num.parse_u64(value)? } catch { _ => return .None }
+        if number == 0 { return .None }
+        if word == "--depth" { a.depth = number } else if word == "--top" { a.top = number }
+        else if word == "--budget" { a.budget = number } else { return .None }
+    }
+    .Some(move a)
+}
+
+/// The text of every file on the map.
+fn read_all(root: str, net: Net) -> Map<str, str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let paths: Vec<str> = []
+    for n in net.nodes { if n.kind == DefKind.File && !n.external { paths.push(n.file.clone()) } }
+    let all = std.tasks.par_map_dynamic(paths, 4) { path =>
+        let raw = std.bytes.Bytes.new()
+        try { raw.push_bytes(std.sys.Fs.read("${root}/${path}")?.view_of()) } catch { _ => {} }
+        std.bytes.Bytes.into_str_lossy(move raw)
+    }
+    let out = Map.new<str, str>()
+    for i in 0..paths.len() { out.insert(paths[i].clone(), all[i].clone()) }
+    move out
+}
+
+/// Reads the project and answers one question about it.
+fn respond(command: str, a: Asked) -> Answer needs { std.sys.Fs, std.sys.Stdio, Ts, std.tasks.Tasks } fails { std.sys.IoError } {
+    let net = build(a.root)?.net
+    match command {
+        "ask" => net.show_ask(read_all(a.root, net), std.text.join(a.names, " "), a.budget),
+        "section" => net.show_section(read_all(a.root, net), a.names[0]),
+        _ => reply(net, command, a),
+    }
+}
+
+fn reply(net: Net, command: str, a: Asked) -> Answer {
+    match command {
+        "find" => net.show_find(a.names[0]),
+        "callers" => net.show_callers(a.names[0]),
+        "callees" => net.show_callees(a.names[0]),
+        "affected" => net.show_affected(a.names[0], a.depth),
+        "explain" => net.show_explain(a.names[0], net.groups()),
+        "outline" => net.show_outline(a.names[0]),
+        "importers" => net.show_importers(a.names[0]),
+        "path" => net.show_path(a.names[0], a.names[1]),
+        "hubs" => net.show_hubs(a.top),
+        "cycles" => net.show_cycles(),
+        _ => net.show_groups(net.groups()),
+    }
+}
+
+fn usage_error() needs { std.sys.Stdio, std.sys.Process } {
+    std.sys.Stdio.eprintln(USAGE)
+    std.sys.Process.exit(2)
+}
+
+fn need_folder(root: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let readable = try { std.sys.Fs.list(root)?; true } catch { _ => false }
+    if !readable {
+        std.sys.Stdio.eprintln("error: not a folder, or it can't be read: ${root}")
+        std.sys.Process.exit(2)
+    }
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host, Ts, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() == 1 && (args[0] == "--version" || args[0] == "-V") {
+            std.sys.Stdio.write_out("bloodmap ${VERSION}\n")?
+            return
+        }
+        if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+            std.sys.Stdio.write_out(USAGE)?
+            return
+        }
+        if args.is_empty() { usage_error() }
+        if names_for(args[0]) is .Some(count) {
+            let .Some(asked) = read_question(args) else { usage_error(); return }
+            if asked.names.len() != count && !(args[0] == "ask" && asked.names.len() > 0) { usage_error() }
+            need_folder(asked.root)
+            let Answer { text, code } = respond(args[0], asked)?
+            std.sys.Stdio.write_out(text)?
+            if code != 0 { std.sys.Process.exit(code) }
+            return
+        }
+        if args[0] == "serve" || args[0] == "setup" {
+            if args.len() > 2 { usage_error() }
+            let root = if args.len() == 2 { args[1].clone() } else { "." }
+            need_folder(root)
+            if args[0] == "serve" { serve(root)?; return }
+            let name = if std.os.argv0_bytes() is .Some(b) { std.bytes.Bytes.into_str_lossy(b.clone()) } else { "bloodmap" }
+            // A bare name is found through PATH; anything else needs its full place.
+            let exe = if name.contains("/") || name.contains("\\") { std.sys.Fs.resolve(name)? } else { name }
+            std.sys.Stdio.write_out(setup(root, exe)?.text)?
+            return
+        }
+        if args.len() > 2 || args[0].starts_with("-") { usage_error() }
+        let root = args[0].clone()
+        need_folder(root)
+        let built = build(root)?
+        let groups = built.net.groups()
+        let graph = std.bytes.Bytes.into_vec(emit(built.net, groups))
+        let out = if args.len() == 2 { args[1].clone() } else { "${root}/bloodmap-out" }
+        if args.len() == 2 { std.sys.Fs.write(out, graph)? } else {
+            std.sys.Fs.make_dir_all(out)?
+            std.sys.Fs.write("${out}/graph.json", graph)?
+            std.sys.Fs.write("${out}/map.html", std.bytes.Bytes.into_vec(page(built.net, groups)))?
+            std.sys.Fs.write("${out}/REPORT.md", std.bytes.of_str(built.net.report(groups)))?
+        }
+        std.sys.Stdio.eprintln("${built.files} files, ${built.net.nodes.len()} nodes, ${built.net.links.len()} edges -> ${out}")
+        if built.broken > 0 { std.sys.Stdio.eprintln("${built.broken} files have syntax errors; their graphs may be incomplete") }
+    }
+}
