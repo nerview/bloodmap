@@ -143,7 +143,10 @@ blood build bloodmap.main --release -o bloodmap.exe
 
 </details>
 
-Found a wrong or missing answer? [Open an issue](https://github.com/nerview/bloodmap/issues) with a few lines of code that show it.
+## Help make it better
+
+Found a wrong or missing answer? [Tell us](https://github.com/nerview/bloodmap/issues/new/choose) with a few lines of code that show it.
+Want to change the code? See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Credits
 

@@ -1,0 +1,29 @@
+name: Wrong or missing answer
+description: bloodmap missed a call, or showed one that isn't real
+labels: [bug]
+body:
+  - type: textarea
+    id: code
+    attributes:
+      label: The code
+      description: The fewest lines that show the problem. Leave out anything private.
+    validations:
+      required: true
+  - type: input
+    id: command
+    attributes:
+      label: What you ran
+      placeholder: bloodmap callers saveUser
+    validations:
+      required: true
+  - type: textarea
+    id: answer
+    attributes:
+      label: What you got, and what you expected
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Run `bloodmap --version`
