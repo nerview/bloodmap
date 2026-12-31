@@ -2,6 +2,7 @@ Package {
     name: "bloodmap"
     version: "0.2.0"
     entry: "bloodmap.main"
+    src: "src"
     ffi: Ffi {
         symbols: ["cg_*"]
         common: Link {

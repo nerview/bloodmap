@@ -1,1 +1,5 @@
 * text=auto eol=lf
+*.png binary
+# Blood is not a language GitHub knows, so helper scripts would be shown as the main language.
+bench/** linguist-documentation
+csrc/** linguist-vendored
